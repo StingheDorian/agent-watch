@@ -13,6 +13,7 @@ const ADAPTERS = [require('../adapters/claude'), require('../adapters/codex'), r
 const POLL_MS = 1500;
 const DISCOVER_MS = 8000;
 const MAX_SESSIONS = 80;
+const NEEDS_GUESS_MS = 30_000; // a guessed "Needs you?" must hold this long before we ping
 const COLLISION_MS = 15 * 60_000; // edits this close together count as a collision
 
 class Monitor extends EventEmitter {
@@ -163,12 +164,26 @@ class Monitor extends EventEmitter {
     this.dirty = true;
   }
 
+  // One "needs you" ping per request (session + when the wait began). Sure
+  // signals ping at once; guesses only once they have held for a while.
+  checkNeeds(s, now, initial) {
+    const st = s.status(now);
+    if (st.key !== 'attention') return;
+    const notified = this.notifiedNeeds || (this.notifiedNeeds = new Set());
+    const key = `${s.id}|${st.since || 0}`;
+    if (notified.has(key)) return;
+    if (!initial && !st.sure && now - (st.since || now) < NEEDS_GUESS_MS) return;
+    notified.add(key);
+    if (!initial) this.emit('needs', { session: s.summary(now) });
+  }
+
   checkTransitions(initial) {
     const now = Date.now();
     for (const s of this.allSessions()) {
       const status = s.status(now).key;
       const prev = this.lastStatus.get(s.id);
       this.lastStatus.set(s.id, status);
+      this.checkNeeds(s, now, initial);
       if (initial || prev === undefined || prev === status) continue;
       this.dirty = true;
       this.emit('transition', { session: s.summary(now), from: prev, to: status });

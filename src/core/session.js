@@ -14,6 +14,7 @@ const SLOW_TOOLS = /^(Bash|PowerShell|Shell|run_in_terminal|Monitor|Agent|Task|W
 const AUTO_MODES = new Set(['auto', 'bypassPermissions', 'acceptEdits', 'dontAsk']);
 // A turn with no activity for this long is treated as stalled / abandoned.
 const STALE_AFTER_MS = 10 * 60_000;
+const GONE_AFTER_MS = 60 * 60_000; // a task silent this long was abandoned, not stalled
 // "Finished" stays highlighted for this long, then fades to idle.
 const FINISHED_FOR_MS = 30 * 60_000;
 
@@ -180,22 +181,23 @@ class Session {
     if (live && live.fresh) {
       const e = live.entry;
       const ask = [...this.pending.values()].find((ev) => ASK_TOOLS.has(ev.tool));
-      if (e && ask) return { key: 'attention', label: 'Asking you', since: ask.ts };
+      if (e && ask) return { key: 'attention', label: 'Asking you', since: ask.ts, sure: true };
       if (e && e.status === 'idle' && this.turnActive && this.pending.size) {
         // Process is idle yet a tool call is unanswered: a permission prompt.
         const oldest = [...this.pending.values()][0];
-        if (now - oldest.ts > 3000) return { key: 'attention', label: 'Needs your OK', since: oldest.ts, hint: `${oldest.tool} waiting for approval` };
+        if (now - oldest.ts > 3000) return { key: 'attention', label: 'Needs your OK', since: oldest.ts, hint: `${oldest.tool} waiting for approval`, sure: true };
       }
-      if (e && e.status && e.status !== 'busy' && e.status !== 'idle') return { key: 'attention', label: 'Needs you', hint: e.status };
+      if (e && e.status && e.status !== 'busy' && e.status !== 'idle') return { key: 'attention', label: 'Needs you', hint: e.status, since: this.lastActivity, sure: true };
       if (e && e.status === 'busy' && !this.turnActive) return { key: 'working', label: 'Working', since: this.lastActivity };
     }
     const quiet = now - this.lastActivity;
     if (this.turnActive) {
-      if (quiet > STALE_AFTER_MS) return { key: 'stalled', label: 'Stalled' };
+      if (quiet > GONE_AFTER_MS) return { key: 'idle', label: 'Stopped', hint: `nothing for ${fmtDur(quiet)}` };
+      if (quiet > STALE_AFTER_MS) return { key: 'stalled', label: 'Stalled', hint: `quiet for ${fmtDur(quiet)}` };
       let oldest = null;
       for (const ev of this.pending.values()) if (!oldest || ev.ts < oldest.ts) oldest = ev;
       if (oldest) {
-        if (ASK_TOOLS.has(oldest.tool)) return { key: 'attention', label: 'Asking you', since: oldest.ts };
+        if (ASK_TOOLS.has(oldest.tool)) return { key: 'attention', label: 'Asking you', since: oldest.ts, sure: true };
         const auto = AUTO_MODES.has(this.permissionMode);
         const limit = SLOW_TOOLS.test(oldest.tool) ? (auto ? 600_000 : 120_000) : auto ? 60_000 : 10_000;
         if (now - oldest.ts > limit)

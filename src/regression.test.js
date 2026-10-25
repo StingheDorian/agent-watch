@@ -233,3 +233,43 @@ test('Claude status line connects, never replaces a foreign one, and disconnects
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a task silent for an hour reads Stopped, not Stalled', () => {
+  const s = new Session({ id: 'copilot:x', agent: 'copilot', file: '' });
+  const t0 = Date.now() - 3 * 3600_000;
+  s.startTurn(t0);
+  s.touch(t0);
+  assert.equal(s.status(t0 + 20 * 60_000).key, 'stalled');
+  const later = s.status(t0 + 2 * 3600_000);
+  assert.equal(later.key, 'idle');
+  assert.equal(later.label, 'Stopped');
+});
+
+test('"needs you" pings once per request; guesses wait 30 s', () => {
+  const original = ADAPTERS.map(a => a.discover);
+  try {
+    ADAPTERS.forEach(a => a.discover = () => []);
+    const monitor = new Monitor({ folders: [] });
+    const pings = [];
+    monitor.on('needs', e => pings.push(e.session.status.label));
+    const s = new Session({ id: 'codex:y', agent: 'codex', file: '' });
+    monitor.tracked.set(s.id, { session: s });
+    const t0 = Date.now();
+    s.startTurn(t0);
+    s.toolStart(t0, { id: 'a', tool: 'Edit', text: 'x', label: 'Edit' });
+    // A guess ("Needs you?" after 10 s) does not ping before it has held 30 s.
+    monitor.checkNeeds(s, t0 + 15_000, false);
+    assert.equal(pings.length, 0);
+    monitor.checkNeeds(s, t0 + 45_000, false);
+    assert.deepEqual(pings, ['Needs you?']);
+    monitor.checkNeeds(s, t0 + 50_000, false);
+    assert.equal(pings.length, 1, 'same request, no second ping');
+    // A question to the user is sure: it pings at once.
+    s.toolEnd(t0 + 51_000, 'a', {});
+    s.toolStart(t0 + 52_000, { id: 'b', tool: 'AskUserQuestion', text: 'q', label: 'Ask' });
+    monitor.checkNeeds(s, t0 + 52_500, false);
+    assert.deepEqual(pings, ['Needs you?', 'Asking you']);
+  } finally {
+    ADAPTERS.forEach((a, i) => a.discover = original[i]);
+  }
+});

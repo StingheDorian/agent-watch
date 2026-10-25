@@ -80,6 +80,7 @@ function start() {
   });
   monitor.on('transition', notifyTransition);
   monitor.on('collision', notifyCollision);
+  monitor.on('needs', notifyNeeds);
   monitor.start();
   live.on('update', () => monitor.applyLive(live));
   live.start();
@@ -281,16 +282,24 @@ function notifyTransition({ session, from, to }) {
   const who = `${AGENT_LABELS[session.agent] || session.agent}${session.project ? ' · ' + session.project : ''}`;
   let title;
   let body;
-  if (to === 'attention' && settings.notify.attention) {
-    title = `${who} needs you`;
-    body = session.status.hint || session.action || session.title;
-  } else if (to === 'finished' && (from === 'working' || from === 'attention') && settings.notify.finished && session.agent !== 'folders') {
+  if (to === 'finished' && (from === 'working' || from === 'attention') && settings.notify.finished && session.agent !== 'folders') {
     title = `${who} finished`;
     body = session.action.replace(/^Said: /, '') || session.title;
   } else {
     return;
   }
   const n = new Notification({ title, body: body.slice(0, 220), icon: statusIcon(to, 64), silent: to !== 'attention' });
+  n.on('click', () => showWindow(session.id));
+  n.show();
+}
+
+// From the monitor's per-request check, so each request pings exactly once.
+function notifyNeeds({ session }) {
+  if (!Notification.isSupported() || !settings.notify.attention) return;
+  const who = `${AGENT_LABELS[session.agent] || session.agent}${session.project ? ' · ' + session.project : ''}`;
+  const title = `${who} — ${session.status.label.replace(/\?$/, '')}`;
+  const body = [session.status.hint, session.title].filter(Boolean).join('\n');
+  const n = new Notification({ title, body: body.slice(0, 220), icon: statusIcon('attention', 64) });
   n.on('click', () => showWindow(session.id));
   n.show();
 }
