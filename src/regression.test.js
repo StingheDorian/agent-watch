@@ -189,3 +189,47 @@ test('collision alarm: strangers on one file trigger it, teammates do not', () =
     ADAPTERS.forEach((a, i) => a.discover = original[i]);
   }
 });
+
+test('plan limits: newest reading wins, stale limit hits vanish, warnings fire once', () => {
+  const limits = require('./core/limits');
+  const now = Date.now();
+  const sessions = [
+    { agent: 'codex', limits: { at: now - 60000, windows: [{ key: 'five_hour', label: '5h', used: 40, resetsAt: now + 3600000 }] } },
+    { agent: 'codex', limits: { at: now - 1000, windows: [{ key: 'five_hour', label: '5h', used: 85, resetsAt: now + 3600000 }] } },
+    { agent: 'claude', limits: { at: now - 7200000, windows: [{ key: 'five_hour', label: '5h', used: 100, hit: true, resetsAt: now - 3600000 }] } },
+  ];
+  const out = limits.collect(sessions, os.tmpdir(), now);
+  assert.equal(out.codex[0].used, 85);
+  assert.deepEqual(out.claude, []);
+  const seen = new Set();
+  assert.equal(limits.crossings(out, seen).length, 1);
+  assert.equal(limits.crossings(out, seen).length, 0);
+  assert.deepEqual(limits.windowFromMinutes(300), { key: 'five_hour', label: '5h' });
+  assert.deepEqual(limits.windowFromMinutes(10080), { key: 'seven_day', label: 'week' });
+});
+
+test('Claude status line connects, never replaces a foreign one, and disconnects', () => {
+  const limits = require('./core/limits');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-home-'));
+  const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+  process.env.USERPROFILE = process.env.HOME = home;
+  try {
+    const file = path.join(home, '.claude', 'settings.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({ model: 'opus' }));
+    assert.equal(limits.claudeStatus(), 'none');
+    assert.equal(limits.connectClaude(), 'ours');
+    const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(after.model, 'opus', 'other settings are kept');
+    assert.match(after.statusLine.command, /statusline\.js/);
+    assert.ok(fs.existsSync(file + '.agent-watch-backup'));
+    assert.equal(limits.disconnectClaude(), 'none');
+    fs.writeFileSync(file, JSON.stringify({ statusLine: { type: 'command', command: 'my-own-line' } }));
+    assert.equal(limits.claudeStatus(), 'other');
+    assert.throws(() => limits.connectClaude(), /already has its own status line/);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).statusLine.command, 'my-own-line');
+  } finally {
+    Object.assign(process.env, saved);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

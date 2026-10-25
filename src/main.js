@@ -8,14 +8,16 @@ const { Live } = require('./core/live');
 const { Launcher } = require('./core/launcher');
 const { Resources } = require('./core/resources');
 const { Cowork } = require('./core/cowork');
+const limits = require('./core/limits');
 
 const AGENT_LABELS = { claude: 'Claude', codex: 'GPT (Codex)', copilot: 'Copilot', folders: 'Folder watch' };
+const limitWarnings = new Set(); // agent|window|reset|level already notified
 
 const DEFAULT_SETTINGS = {
   lookbackHours: 72,
   folders: [],
   agents: { claude: true, codex: true, copilot: true, folders: true },
-  notify: { finished: true, attention: true, collision: true },
+  notify: { finished: true, attention: true, collision: true, limits: true },
   closeToTray: true,
 };
 
@@ -309,6 +311,7 @@ function registerIpc() {
   ipcMain.handle('state', () => monitor.snapshot());
   ipcMain.handle('detail', (_e, id) => monitor.detail(id));
   ipcMain.handle('settings:get', () => settings);
+  ipcMain.handle('limits:claude', (_e, on) => (on ? limits.connectClaude() : limits.disconnectClaude()));
   ipcMain.handle('settings:set', (_e, next) => {
     settings = {
       ...settings,
@@ -522,8 +525,28 @@ function telemetry() {
     tokensToday,
     tokensByAgent: byAgent,
     sessions,
+    limits: planLimits(),
+    claudeStatusLine: limits.claudeStatus(),
   };
 }
+
+// Plan usage per AI, with one notification when a window passes 80% / 100%.
+function planLimits() {
+  const out = limits.collect(monitor.allSessions(), app.getPath('userData'));
+  const fresh = limits.crossings(out, limitWarnings);
+  if (!limitsPrimed) {
+    limitsPrimed = true; // don't announce what was already true at startup
+    return out;
+  }
+  for (const { agent, window: w, level } of fresh) {
+    if (!Notification.isSupported() || settings.notify.limits === false) continue;
+    const resets = w.resetsAt ? ` · resets ${new Date(w.resetsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+    const title = level >= 100 ? `${AGENT_LABELS[agent] || agent} hit its ${w.label} limit` : `${AGENT_LABELS[agent] || agent} is at ${Math.round(w.used)}% of its ${w.label} limit`;
+    new Notification({ title, body: `Plan usage${resets}`, icon: statusIcon('attention', 64), silent: level < 100 }).show();
+  }
+  return out;
+}
+let limitsPrimed = false;
 
 function registerCoworkIpc() {
   ipcMain.handle('cowork:state', () => cowork.state());

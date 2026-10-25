@@ -43,6 +43,12 @@ module.exports = {
 
       case 'assistant': {
         const msg = rec.message || {};
+        // A hit limit: Claude Code records which window and when it resets.
+        const q = rec.error === 'rate_limit' && (rec.quotaLimits || (rec.apiErrorParams || {}).rate_limit_info);
+        if (q && q.rateLimitType) {
+          const label = { five_hour: '5h', seven_day: 'week', seven_day_opus: 'week (Opus)' }[q.rateLimitType] || q.rateLimitType;
+          s.limits = { at: Date.parse(rec.timestamp) || Date.now(), windows: [{ key: q.rateLimitType, label, used: 100, hit: true, resetsAt: q.resetsAt ? q.resetsAt * 1000 : 0 }] };
+        }
         if (msg.model && msg.model !== '<synthetic>') s.model = msg.model;
         // Streaming splits one message across several records; count usage once.
         if (msg.usage && msg.id && !st.seenMessages.has(msg.id)) {

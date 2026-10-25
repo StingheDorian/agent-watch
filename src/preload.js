@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld('watch', {
   onTelemetry: (fn) => ipcRenderer.on('telemetry', (_e, t) => fn(t)),
   stopAgent: (id) => ipcRenderer.invoke('agent:stop', id),
   launchInfo: () => ipcRenderer.invoke('launch:info'),
+  claudeStatusLine: (on) => ipcRenderer.invoke('limits:claude', on),
   launchApp: (appId, minimize) => ipcRenderer.invoke('launch:app', appId, minimize),
   launchAgent: (opts) => ipcRenderer.invoke('launch:agent', opts),
   launchVSCode: (opts) => ipcRenderer.invoke('launch:vscode', opts),

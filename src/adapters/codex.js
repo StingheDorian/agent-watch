@@ -1,5 +1,6 @@
 // OpenAI Codex (CLI and desktop): ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]
 
+const { windowFromMinutes } = require('../core/limits');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -79,6 +80,14 @@ function handleEvent(s, p, ts) {
         s.tokens.cached = u.cached_input_tokens || 0;
         s.tokens.output = u.output_tokens || 0;
         s.addTokens(ts, s.tokens.input + s.tokens.output - before);
+      }
+      // Plan usage: primary is the 5-hour window, secondary the weekly one.
+      const rl = p.rate_limits;
+      if (rl) {
+        const windows = [rl.primary, rl.secondary]
+          .filter((w) => w && typeof w.used_percent === 'number')
+          .map((w) => ({ ...windowFromMinutes(w.window_minutes), used: w.used_percent, resetsAt: w.resets_at ? w.resets_at * 1000 : 0 }));
+        if (windows.length) s.limits = { at: Date.parse(ts) || Date.now(), windows };
       }
       return;
     }

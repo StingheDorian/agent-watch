@@ -5,7 +5,7 @@ at the right moment, without noise.
 
 ## 1. Warn before it hurts
 - [x] **Collision alarm** — two agents that aren't working together edit the same file: red bolt + halos, a banner naming the file, one notification. Teammates (same hub task or the Room) never trigger it.
-- [ ] **Limit meter** — how much of each plan's window is used and when it resets; warn near the limit.
+- [x] **Limit meter** — 5h and weekly windows for GPT (from its logs) and Claude (opt-in status line, or a hit limit from its logs), reset times, a notification at 80% and 100%.
 - [ ] **Reliable "Needs you"** — one notification per approval request with a click straight to it; fewer false "stalled" warnings.
 
 ## 2. Calm by default

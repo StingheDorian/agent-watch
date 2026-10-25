@@ -935,7 +935,47 @@ function renderMeters() {
         return bar(`${avatar(agent)} ${esc(a.label)}`, `${num(n)}${r}`, n / max, a.color);
       })
       .join('') || '<div class="empty">no tokens yet today</div>';
+  renderLimits(t);
 }
+
+// How full each plan window is, and when it resets.
+function renderLimits(t) {
+  const lim = t.limits || {};
+  const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const when = (ms) => (!ms ? '' : ms - Date.now() < 86400000 ? hhmm(ms) : new Date(ms).toLocaleDateString([], { weekday: 'short' }) + ' ' + hhmm(ms));
+  let html = '';
+  for (const agent of ['claude', 'codex', ...Object.keys(lim).filter((a) => a !== 'claude' && a !== 'codex')]) {
+    const a = agentOf(agent);
+    for (const w of lim[agent] || []) {
+      const resets = w.reset ? 'reset' : w.resetsAt ? `resets ${when(w.resetsAt)}` : '';
+      html += bar(`${avatar(agent)} ${esc(a.label)} · ${esc(w.label)}`, `${Math.round(w.used)}%${resets ? ` <small>${resets}</small>` : ''}`, w.used / 100, a.color, w.used >= 80);
+    }
+  }
+  // Claude only reports its usage through a status line, which is opt-in.
+  const claudeLive = (lim.claude || []).some((w) => w.used < 100 || w.reset);
+  if (t.claudeStatusLine === 'none' && !claudeLive) {
+    html += `<div class="limit-connect">${avatar('claude')} Claude usage isn’t connected <button id="claudeConnect" title="Adds a small status line to Claude Code that shows your plan usage there and shares it with Agent Watch. Undo any time from this panel.">Connect</button></div>`;
+  }
+  if (t.claudeStatusLine === 'ours') html += `<div class="limit-connect">Claude usage via its status line <button id="claudeDisconnect" title="Remove the Agent Watch status line from Claude Code">disconnect</button></div>`;
+  const el = $('limitBars');
+  html = html || '<div class="empty">no limit data yet</div>';
+  if (el._html !== html) el.innerHTML = el._html = html;
+}
+$('limitBars').addEventListener('click', async (e) => {
+  if (e.target.id === 'claudeDisconnect') {
+    e.target.disabled = true;
+    await window.watch.claudeStatusLine(false);
+    return;
+  }
+  if (e.target.id !== 'claudeConnect') return;
+  e.target.disabled = true;
+  try {
+    await window.watch.claudeStatusLine(true);
+    e.target.closest('.limit-connect').innerHTML = `${avatar('claude')} Connected — numbers appear after Claude’s next reply`;
+  } catch (err) {
+    e.target.closest('.limit-connect').textContent = err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  }
+});
 
 window.watch.onTelemetry(() => renderMeters());
 window.watch.onAgentEvent(onAgentEvent);
