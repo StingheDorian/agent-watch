@@ -1,0 +1,15 @@
+{
+  "name": "agent-watch",
+  "version": "0.1.0",
+  "description": "Desktop monitor for AI coding agents (Claude Code, Codex, GitHub Copilot, any tool editing your folders)",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "check": "node src/selftest.js",
+    "test": "node --test src/regression.test.js"
+  },
+  "devDependencies": {
+    "electron": "^38.8.6"
+  }
+}

@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
+    <title>Agent Watch</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- ── command bar ─────────────────────────────────────────────── -->
+    <header class="bar">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <span class="brand-name">AGENT<b>WATCH</b></span>
+        <span class="clock" id="clock">--:--:--</span>
+      </div>
+      <div class="kpis" id="kpis"></div>
+      <div class="bar-actions">
+        <button id="summonBtn" class="cta">+ summon</button>
+        <button id="settingsBtn" class="txt">settings</button>
+        <div class="winctl">
+          <button id="winPin" title="Keep on top of other windows" aria-label="Keep on top"><svg viewBox="0 0 10 10"><path d="M5 1v5M2.5 6h5M5 6v3" /></svg></button>
+          <button id="winMin" aria-label="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8" /></svg></button>
+          <button id="winMax" aria-label="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" /></svg></button>
+          <button id="winClose" class="close" aria-label="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <main class="deck">
+      <!-- ── left: gauges + agent lanes ──────────────────────────────── -->
+      <div class="left">
+      <section class="pane">
+        <div class="pane-head"><h2>System</h2><span class="hint-num" id="gaugeNote"></span></div>
+        <div class="gauges">
+          <canvas id="gCpu"></canvas>
+          <canvas id="gRam"></canvas>
+          <canvas id="gTok"></canvas>
+        </div>
+      </section>
+      <section class="lanes pane">
+        <div class="pane-head">
+          <h2>Agents</h2>
+          <div class="seg small" id="laneFilter">
+            <button data-lanes="active" class="on">active</button>
+            <button data-lanes="all">all</button>
+          </div>
+        </div>
+        <div id="laneList" class="lane-list"></div>
+      </section>
+      </div>
+
+      <!-- ── centre: timeline + telemetry ────────────────────────────── -->
+      <section class="centre">
+        <div class="city pane">
+          <div class="pane-head"><h2>Agent city</h2><span class="hint-num" id="cityNote"></span></div>
+          <div class="city-wrap" id="cityWrap">
+            <canvas id="cityCanvas"></canvas>
+            <div class="tl-tip" id="cityTip" hidden></div>
+          </div>
+        </div>
+        <div class="timeline pane">
+          <div class="pane-head">
+            <h2>Timeline</h2>
+            <div class="seg small" id="zoom">
+              <button data-zoom="1">1h</button>
+              <button data-zoom="3" class="on">3h</button>
+              <button data-zoom="12">12h</button>
+              <button data-zoom="24">24h</button>
+            </div>
+          </div>
+          <div class="tl-wrap" id="tlWrap">
+            <canvas id="tlCanvas"></canvas>
+            <div class="tl-tip" id="tlTip" hidden></div>
+          </div>
+        </div>
+
+        <!-- agent detail drawer, slides over the centre -->
+        <aside class="drawer" id="drawer" hidden>
+          <div class="drawer-head">
+            <div>
+              <div class="eyebrow" id="dEyebrow"></div>
+              <h1 id="dTitle"></h1>
+            </div>
+            <button class="txt" id="drawerClose">close ✕</button>
+          </div>
+          <div class="readouts" id="dReadouts"></div>
+          <div class="drawer-body">
+            <div class="steps-col">
+              <h3>Steps</h3>
+              <ol id="dSteps" class="steps"></ol>
+            </div>
+            <div class="talk-col">
+              <h3>Talk</h3>
+              <div id="talkLog" class="talk-log"></div>
+              <form id="talkForm" class="talk-form" autocomplete="off">
+                <textarea id="talkInput" rows="2" spellcheck="false"></textarea>
+                <button type="submit" id="talkSend" class="cta">send</button>
+              </form>
+              <p id="talkNote" class="note"></p>
+              <h3>Files</h3>
+              <ul id="dFiles" class="files"></ul>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ── cowork ─────────────────────────────────────────────────── -->
+      <section class="cowork pane">
+        <div class="pane-head tabs" id="coTabs">
+          <button data-tab="board" class="on">Board</button>
+          <button data-tab="room">Room</button>
+          <button data-tab="space">Workspace</button>
+        </div>
+
+        <div class="co-body" id="tab-board">
+          <form class="task-new" id="taskForm" autocomplete="off">
+            <textarea id="taskPrompt" rows="2" placeholder="new task — what should get done?"></textarea>
+            <div class="row">
+              <div class="seg small" id="taskAgents">
+                <button type="button" data-agent-pick="claude" class="on">Claude</button>
+                <button type="button" data-agent-pick="codex">GPT</button>
+                <button type="button" data-agent-pick="ollama" title="Local Ollama — workspace access is limited to the selected folder">Ollama</button>
+              </div>
+              <div class="seg small" id="taskKind">
+                <button type="button" data-kind-pick="work" class="on">work</button>
+                <button type="button" data-kind-pick="chat">chat</button>
+              </div>
+            </div>
+            <div class="row" id="taskFolderRow">
+              <select id="taskFolder"></select>
+              <button type="button" class="txt" id="taskBrowse">browse</button>
+            </div>
+            <div class="row" id="taskWebRow" hidden>
+              <label class="check"><input type="checkbox" id="taskWeb" /> Allow Ollama to fetch public HTTPS pages</label>
+            </div>
+            <div class="row">
+              <button type="submit" class="cta" id="taskAddRun">add &amp; run</button>
+              <button type="button" class="txt" id="taskAdd">add to queue</button>
+            </div>
+            <p class="note" id="taskNote"></p>
+          </form>
+          <div id="board" class="board"></div>
+        </div>
+
+        <div class="co-body" id="tab-room" hidden>
+          <div id="roomLog" class="room-log"></div>
+          <form class="room-form" id="roomForm" autocomplete="off">
+            <textarea id="roomInput" rows="2" placeholder="say something to the room…" title="Plain chat — agents cannot access your files here. Use → task on a reply to make a board task."></textarea>
+            <div class="row">
+              <div class="seg small" id="roomAgents">
+                <button type="button" data-room-agent="claude" class="on">Claude</button>
+                <button type="button" data-room-agent="codex" class="on">GPT</button>
+                <button type="button" data-room-agent="ollama" title="Local Ollama">Ollama</button>
+              </div>
+              <button type="submit" class="cta">send</button>
+            </div>
+            <div class="row">
+              <span class="txt" title="Autopilot: the hub passes each reply to the other AI for this many turns, so they keep talking without you. Each turn uses your plan.">autopilot</span>
+              <div class="seg small" id="roomAuto">
+                <button type="button" data-auto="0">off</button>
+                <button type="button" data-auto="4">4</button>
+                <button type="button" data-auto="8">8</button>
+                <button type="button" data-auto="12" class="on">12</button>
+              </div>
+              <span class="txt">turns</span>
+            </div>
+            <p class="note auto-status" id="roomAutoStatus" hidden></p>
+            <div class="row">
+              <button type="button" class="txt" id="roomDiscuss">let them discuss ↻</button>
+              <button type="button" class="txt" id="roomClear">clear room</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="co-body" id="tab-space" hidden>
+          <div class="row">
+            <select id="spaceFolder"></select>
+            <button class="txt" id="spaceBrowse">browse</button>
+          </div>
+          <div id="spaceAgents" class="space-agents"></div>
+          <h3>Changed files</h3>
+          <ul id="spaceFiles" class="space-files"></ul>
+        </div>
+      </section>
+    </main>
+
+    <!-- diff viewer -->
+    <div id="diff" class="veil" hidden>
+      <div class="modal">
+        <div class="modal-head"><h2 id="diffTitle"></h2><button class="txt" id="diffClose">close ✕</button></div>
+        <pre id="diffBody" class="diff-body"></pre>
+      </div>
+    </div>
+
+    <!-- summon -->
+    <div id="summon" class="veil" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Summon</h2>
+          <button class="txt" id="summonClose">close ✕</button>
+        </div>
+
+        <section>
+          <h3>New conversation</h3>
+          <div class="row">
+            <div class="seg" id="convAgent">
+              <button data-pick-agent="claude" class="on">Claude</button>
+              <button data-pick-agent="codex">GPT</button>
+              <button data-pick-agent="ollama">Ollama</button>
+            </div>
+            <div class="seg" id="convKind">
+              <button data-pick-kind="chat" class="on">just chat</button>
+              <button data-pick-kind="work">work in a folder</button>
+            </div>
+          </div>
+          <div class="row" id="convFolderRow" hidden>
+            <select id="convFolder"></select>
+            <button class="txt" id="convBrowse">browse</button>
+          </div>
+          <div class="row" id="convWebRow" hidden>
+            <label class="check"><input type="checkbox" id="convWeb" /> Allow Ollama to fetch public HTTPS pages</label>
+          </div>
+          <textarea id="convText" rows="3" placeholder="say something…"></textarea>
+          <div class="row"><button class="cta" id="convStart">start</button></div>
+          <p class="note" id="convHint"></p>
+        </section>
+
+        <section>
+          <h3>Background Claude agent</h3>
+          <div class="row">
+            <select id="sumFolder"></select>
+            <button class="txt" id="sumBrowse">browse</button>
+          </div>
+          <textarea id="sumTask" rows="2" placeholder="what should it do?"></textarea>
+          <div class="row">
+            <select id="sumMode">
+              <option value="auto">auto — Claude decides what is safe</option>
+              <option value="acceptEdits">accept edits — asks before commands</option>
+              <option value="plan">plan — proposes, changes nothing</option>
+              <option value="manual">ask — anything risky is refused in background</option>
+            </select>
+          </div>
+          <label class="check"><input type="checkbox" id="sumVSCode" /> also open a VS Code window attached to it</label>
+          <label class="check"><input type="checkbox" id="sumMin" checked /> keep that window minimized</label>
+          <div class="row">
+            <button class="cta" id="sumStart">launch in background</button>
+            <button class="txt" id="sumInteractive">VS Code + Claude</button>
+          </div>
+          <p class="note" id="autoTasksNote" hidden></p>
+          <p class="note" id="sumStatus"></p>
+        </section>
+
+        <section>
+          <h3>App shortcuts</h3>
+          <div id="appList" class="apps"></div>
+          <p class="note">Just opens the app. Chats inside those windows live on their servers and aren’t visible here — start a conversation above to keep it in the hub.</p>
+        </section>
+      </div>
+    </div>
+
+    <!-- settings -->
+    <div id="settings" class="veil" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <button class="txt" id="settingsClose">close ✕</button>
+        </div>
+        <section>
+          <h3>Agents</h3>
+          <div id="agentToggles" class="opts"></div>
+        </section>
+        <section>
+          <h3>Watched folders</h3>
+          <p class="note">Every file change in these folders, from any tool — Cursor, Windsurf, Aider, scripts, or you.</p>
+          <div id="folderList" class="folders"></div>
+          <button id="addFolder" class="txt">+ add folder</button>
+        </section>
+        <section>
+          <h3>Notify me</h3>
+          <div class="opts">
+            <label class="check"><input type="checkbox" id="notifyAttention" /> when an agent seems to need me</label>
+            <label class="check"><input type="checkbox" id="notifyFinished" /> when an agent finishes</label>
+          </div>
+        </section>
+        <section>
+          <h3>General</h3>
+          <div class="opts">
+            <label class="check"><input type="checkbox" id="closeToTray" /> keep running in the tray when closed</label>
+            <label class="check">show the last
+              <select id="lookback">
+                <option value="12">12 hours</option>
+                <option value="24">day</option>
+                <option value="72">3 days</option>
+                <option value="168">week</option>
+                <option value="720">30 days</option>
+              </select>
+            </label>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <script src="lib.js"></script>
+    <script src="app.js"></script>
+    <script src="city.js"></script>
+    <script src="cowork.js"></script>
+  </body>
+</html>

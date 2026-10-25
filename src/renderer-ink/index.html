@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
+    <title>Agent Watch</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <canvas id="backdrop"></canvas>
+    <header class="top">
+      <div class="mark">
+        <canvas id="markOrb" class="mark-orb"></canvas>
+        <span class="mark-name">agent watch</span>
+      </div>
+      <p id="summary" class="summary"></p>
+      <div class="top-actions">
+        <input id="search" class="search" type="search" placeholder="search" spellcheck="false" />
+        <button id="viewBtn" class="ghost">list</button>
+        <button id="summonBtn" class="ghost summon-btn">+ summon</button>
+        <button id="settingsBtn" class="ghost">settings</button>
+        <div class="winctl">
+          <button id="winPin" aria-label="Keep on top" title="Keep on top of other windows"><svg viewBox="0 0 10 10"><path d="M5 1v5M2.5 6h5M5 6v3" /></svg></button>
+          <button id="winMin" aria-label="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8" /></svg></button>
+          <button id="winMax" aria-label="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" /></svg></button>
+          <button id="winClose" class="close" aria-label="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div id="colony" class="colony" hidden>
+      <canvas id="colonyCanvas"></canvas>
+      <div id="colonyLabels" class="colony-labels"></div>
+      <p class="colony-empty">no agents yet — summon one</p>
+      <p class="colony-hint">touch a creature to look inside</p>
+    </div>
+
+    <div class="layout">
+      <aside class="side">
+        <nav id="filters" class="filters"></nav>
+        <div id="sessionList" class="sessions"></div>
+      </aside>
+      <main id="detail" class="detail"></main>
+    </div>
+
+    <div id="summon" class="veil" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Summon</h2>
+          <button class="ghost" id="summonClose">close</button>
+        </div>
+
+        <section class="conv">
+          <h3>New conversation</h3>
+          <div class="seg" id="convAgent">
+            <button data-pick-agent="claude" class="on">Claude</button>
+            <button data-pick-agent="codex">GPT</button>
+            <button data-pick-agent="ollama">Ollama</button>
+          </div>
+          <div class="seg" id="convKind">
+            <button data-pick-kind="chat" class="on">just chat</button>
+            <button data-pick-kind="work">work in a folder</button>
+          </div>
+          <div class="field" id="convFolderField" hidden>
+            <label for="convFolder">folder</label>
+            <div class="row-inline">
+              <select id="convFolder"></select>
+              <button class="ghost" id="convBrowse">browse</button>
+            </div>
+          </div>
+          <div class="field" id="convWebRow" hidden>
+            <label><input type="checkbox" id="convWeb" /> allow Ollama to fetch public HTTPS pages</label>
+          </div>
+          <textarea id="convText" rows="3" placeholder="say something…"></textarea>
+          <div class="actions">
+            <button class="btn-ink" id="convStart">start</button>
+          </div>
+          <p class="hint" id="convHint"></p>
+        </section>
+
+        <section>
+          <h3>Claude agent</h3>
+          <div class="field">
+            <label for="sumFolder">folder</label>
+            <div class="row-inline">
+              <select id="sumFolder"></select>
+              <button class="ghost" id="sumBrowse">browse</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="sumTask">task</label>
+            <textarea id="sumTask" rows="3" placeholder="what should it do?"></textarea>
+          </div>
+          <div class="field">
+            <label for="sumMode">permissions</label>
+            <select id="sumMode">
+              <option value="auto">auto — Claude decides what is safe</option>
+              <option value="acceptEdits">accept edits — asks before commands</option>
+              <option value="plan">plan — proposes, changes nothing</option>
+              <option value="manual">ask — anything risky is refused in background</option>
+            </select>
+          </div>
+          <div class="opts">
+            <label><input type="checkbox" id="sumVSCode" checked /> also open a VS Code window attached to it</label>
+            <label><input type="checkbox" id="sumMin" checked /> keep that window minimized</label>
+          </div>
+          <div class="actions">
+            <button class="btn-ink" id="sumStart">launch in background</button>
+            <button class="btn-line" id="sumInteractive" title="New VS Code window with an interactive claude in its terminal">VS Code + Claude</button>
+          </div>
+          <p class="hint" id="autoTasksNote" hidden></p>
+          <p class="status-line" id="sumStatus"></p>
+        </section>
+
+        <section>
+          <h3>App shortcuts</h3>
+          <div id="appList" class="apps"></div>
+          <p class="hint">Just opens the app. Chats inside these windows live on their servers and aren’t visible here — start a conversation above to keep it in the hub.</p>
+        </section>
+      </div>
+    </div>
+
+    <div id="settings" class="veil" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <button class="ghost" id="settingsClose">close</button>
+        </div>
+
+        <section>
+          <h3>Agents</h3>
+          <div id="agentToggles" class="opts"></div>
+        </section>
+
+        <section>
+          <h3>Watched folders</h3>
+          <p class="hint">Every file change in these folders, from any tool — Cursor, Windsurf, Aider, scripts, or you.</p>
+          <div id="folderList" class="folders"></div>
+          <button id="addFolder" class="ghost">+ add folder</button>
+        </section>
+
+        <section>
+          <h3>Notify me</h3>
+          <div class="opts">
+            <label><input type="checkbox" id="notifyAttention" /> when an agent seems to need me</label>
+            <label><input type="checkbox" id="notifyFinished" /> when an agent finishes</label>
+          </div>
+        </section>
+
+        <section>
+          <h3>General</h3>
+          <div class="opts">
+            <label><input type="checkbox" id="closeToTray" /> keep running in the tray when closed</label>
+            <label>show the last
+              <select id="lookback">
+                <option value="12">12 hours</option>
+                <option value="24">day</option>
+                <option value="72">3 days</option>
+                <option value="168">week</option>
+                <option value="720">30 days</option>
+              </select>
+            </label>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <script src="backdrop.js"></script>
+    <script src="orb.js"></script>
+    <script src="colony.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
