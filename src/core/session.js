@@ -165,10 +165,12 @@ class Session {
   fileTouched(file, edit, ts) {
     if (!file) return;
     file = normPath(file);
-    const rec = this.files.get(file) || { reads: 0, edits: 0, last: 0 };
-    if (edit) rec.edits++;
-    else rec.reads++;
+    const rec = this.files.get(file) || { reads: 0, edits: 0, last: 0, lastEdit: 0 };
     rec.last = toMs(ts) || Date.now();
+    if (edit) {
+      rec.edits++;
+      rec.lastEdit = rec.last;
+    } else rec.reads++;
     this.files.set(file, rec);
   }
 

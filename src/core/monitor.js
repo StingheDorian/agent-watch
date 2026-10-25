@@ -2,6 +2,7 @@
 // status transitions (started working, needs you, finished).
 
 const fs = require('fs');
+const path = require('path');
 const { EventEmitter } = require('events');
 const { Session } = require('./session');
 const { LineTail, parseLines } = require('./tail');
@@ -12,6 +13,7 @@ const ADAPTERS = [require('../adapters/claude'), require('../adapters/codex'), r
 const POLL_MS = 1500;
 const DISCOVER_MS = 8000;
 const MAX_SESSIONS = 80;
+const COLLISION_MS = 15 * 60_000; // edits this close together count as a collision
 
 class Monitor extends EventEmitter {
   constructor(settings) {
@@ -127,6 +129,7 @@ class Monitor extends EventEmitter {
     for (const t of this.tracked.values()) if (t.adapter.tick) t.adapter.tick(t.session, t.state);
     this.folders.tick();
     this.checkTransitions(initial);
+    this.checkCollisions(initial);
     this.emitUpdate();
   }
 
@@ -172,6 +175,40 @@ class Monitor extends EventEmitter {
     }
   }
 
+  // Two sessions that aren't working together editing the same file within
+  // COLLISION_MS. Teammates (one hub task, or the Room) are meant to share
+  // files, so they count as one. The folder watcher sees everyone's edits.
+  findCollisions(now = Date.now()) {
+    const team = this.teamOf ? this.teamOf() : new Map(); // sessionId -> team key
+    const byFile = new Map();
+    for (const s of this.allSessions()) {
+      if (s.agent === 'folders') continue;
+      for (const [file, f] of s.files) {
+        if (!f.lastEdit || now - f.lastEdit > COLLISION_MS) continue;
+        const key = process.platform === 'win32' ? file.toLowerCase() : file;
+        const hit = byFile.get(key) || { file, name: path.basename(file), sessions: [] };
+        hit.sessions.push({ id: s.id, agent: s.agent, title: s.summary(now).title, lastEdit: f.lastEdit });
+        byFile.set(key, hit);
+      }
+    }
+    return [...byFile.entries()]
+      .filter(([, hit]) => new Set(hit.sessions.map((x) => team.get(x.id) || x.id)).size > 1)
+      .map(([key, hit]) => ({ key: key + '|' + hit.sessions.map((x) => x.id).sort().join('|'), ...hit, last: Math.max(...hit.sessions.map((x) => x.lastEdit)) }))
+      .sort((a, b) => b.last - a.last);
+  }
+
+  checkCollisions(initial) {
+    const list = this.findCollisions();
+    const seen = this.seenCollisions || (this.seenCollisions = new Set());
+    for (const c of list) {
+      if (seen.has(c.key)) continue;
+      seen.add(c.key);
+      if (!initial) this.emit('collision', c);
+    }
+    if (list.map((c) => c.key).join() !== (this.collisions || []).map((c) => c.key).join()) this.dirty = true;
+    this.collisions = list;
+  }
+
   emitUpdate() {
     // Status depends on the clock, so refresh at least every few polls.
     this.ticks = (this.ticks || 0) + 1;
@@ -188,7 +225,7 @@ class Monitor extends EventEmitter {
       .sort((a, b) => rank(a) - rank(b) || b.lastActivity - a.lastActivity);
     const counts = { working: 0, attention: 0, finished: 0, idle: 0, stalled: 0 };
     for (const s of sessions) counts[s.status.key]++;
-    return { now, sessions, counts };
+    return { now, sessions, counts, collisions: this.collisions || [] };
   }
 
   // Applies `claude agents` status to Claude sessions. An idle process with an

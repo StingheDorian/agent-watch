@@ -435,3 +435,9 @@ body { background: #f6f5f1; }
 @keyframes blot { 0%, 100% { transform: translateY(-50%) scale(0.85); } 50% { transform: translateY(-50%) scale(1.1); } }
 .meter.hot { --c: var(--needs) !important; }
 .small-seg button { padding: 2px 8px; font-size: 11.5px; }
+
+/* collision alarm */
+.collision-bar { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; flex-direction: column; gap: 6px; align-items: center; }
+.collision-bar button { background: #d63a2a; color: #fff; border: 0; border-radius: 999px; padding: 7px 16px; font-size: 13px; cursor: pointer; box-shadow: 0 6px 22px rgba(214,58,42,0.35); animation: collide 1.2s ease-in-out infinite; }
+.collision-bar code { font-family: inherit; font-weight: 600; background: rgba(255,255,255,0.18); border-radius: 6px; padding: 1px 6px; }
+@keyframes collide { 50% { box-shadow: 0 6px 30px rgba(214,58,42,0.6); } }

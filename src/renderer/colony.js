@@ -24,6 +24,7 @@ const Colony = (() => {
   let h = 0;
   let hover = null;
   let collaboration = { participants: [], sessions: {}, active: false };
+  let collisions = []; // [{ name, sessions: [{ id }] }] from the monitor
 
   function resize() {
     const dpr = window.devicePixelRatio || 1;
@@ -298,6 +299,51 @@ const Colony = (() => {
     ctx.restore();
   }
 
+  // Agents editing the same file: a jagged red bolt between them and a
+  // throbbing red halo, so a collision is visible from across the room.
+  function collisionMarks(now) {
+    if (!collisions.length) return;
+    const beat = 0.55 + 0.45 * Math.sin(now / 160);
+    ctx.save();
+    const ringed = new Set();
+    for (const c of collisions) {
+      const list = c.sessions.map((x) => nodes.get(x.id)).filter(Boolean);
+      for (const n of list) {
+        if (ringed.has(n)) continue;
+        ringed.add(n);
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.S * 0.62 + beat * 6, 0, TAU);
+        ctx.strokeStyle = `rgba(214,58,42,${0.35 + 0.5 * beat})`;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+      for (let i = 1; i < list.length; i++) {
+        const a = list[i - 1];
+        const b = list[i];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const segs = Math.max(6, Math.round(d / 28));
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        for (let k = 1; k < segs; k++) {
+          const u = k / segs;
+          const jag = Math.sin(k * 12.9898 + Math.floor(now / 90)) * 9;
+          ctx.lineTo(a.x + dx * u - (dy / d) * jag, a.y + dy * u + (dx / d) * jag);
+        }
+        ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = `rgba(214,58,42,${0.45 + 0.4 * beat})`;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.font = '600 12px "Segoe UI Variable Text", "Segoe UI", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#d63a2a';
+        ctx.fillText(`⚠ ${c.name}`, (a.x + b.x) / 2, (a.y + b.y) / 2 - 12);
+      }
+    }
+    ctx.restore();
+  }
+
   // Files float on an arc above the creature; fresh edits get a tendril.
   function drawFiles(n, now) {
     const files = [...n.files.values()];
@@ -349,6 +395,7 @@ const Colony = (() => {
     ctx.clearRect(0, 0, w, h);
     threads(now);
     collaborationThreads(now);
+    collisionMarks(now);
     const r = view.getBoundingClientRect();
     const pointer = { x: Orb.pointer.x - r.left, y: Orb.pointer.y - r.top };
     const wall = Date.now();
@@ -399,6 +446,9 @@ const Colony = (() => {
   return {
     sync,
     setCollaboration,
+    setCollisions(list) {
+      collisions = Array.isArray(list) ? list : [];
+    },
     onPick(fn) {
       pick = fn;
     },

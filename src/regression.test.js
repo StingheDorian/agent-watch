@@ -155,3 +155,37 @@ test('a UTF-8 character split across two reads is decoded intact', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('collision alarm: strangers on one file trigger it, teammates do not', () => {
+  const original = ADAPTERS.map(a => a.discover);
+  try {
+    ADAPTERS.forEach(a => a.discover = () => []);
+    const monitor = new Monitor({ folders: [] });
+    const now = Date.now();
+    const add = (id, agent, file) => {
+      const session = new Session({ id, agent, file: '' });
+      session.toolStart(now, { tool: 'Edit', text: 'x', label: 'Edit', files: [file], edit: true });
+      monitor.tracked.set(id, { session, tail: { file: '', read: () => [] }, adapter: { agent }, state: {} });
+    };
+    add('claude:a', 'claude', 'C:\\proj\\bridge.js');
+    add('copilot:b', 'copilot', 'c:/proj/bridge.js'); // same file, other spelling
+    add('claude:c', 'claude', 'C:\\proj\\other.js');
+    const alarms = [];
+    monitor.on('collision', c => alarms.push(c));
+    monitor.checkCollisions(false);
+    assert.equal(alarms.length, 1);
+    assert.equal(alarms[0].name, 'bridge.js');
+    assert.deepEqual(alarms[0].sessions.map(s => s.id).sort(), ['claude:a', 'copilot:b']);
+    monitor.checkCollisions(false);
+    assert.equal(alarms.length, 1, 'one notification per collision');
+    // The same two sessions as one hub team: no alarm.
+    monitor.teamOf = () => new Map([['claude:a', 'task:t1'], ['copilot:b', 'task:t1']]);
+    assert.equal(monitor.findCollisions().length, 0);
+    // A read never counts, only edits.
+    monitor.teamOf = null;
+    monitor.tracked.get('claude:c').session.toolStart(now, { tool: 'Read', text: 'x', label: 'Read', files: ['C:\\proj\\bridge.js'] });
+    assert.equal(monitor.findCollisions().length, 1);
+  } finally {
+    ADAPTERS.forEach((a, i) => a.discover = original[i]);
+  }
+});

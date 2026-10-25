@@ -277,6 +277,14 @@ class Cowork extends EventEmitter {
 
   // ---- bridge events ---------------------------------------------------------------
 
+  // sessionId -> team key, for sessions the hub put together on purpose.
+  teamMap() {
+    const team = new Map();
+    for (const task of this.tasks) for (const run of task.runs || []) if (run.sessionId) team.set(run.sessionId, 'task:' + task.id);
+    for (const id of Object.values(this.room.sessions || {})) if (id) team.set(id, 'room');
+    return team;
+  }
+
   onEvent(ev) {
     const route = this.routes.get(ev.sessionId);
     if (!route) return;

@@ -804,9 +804,30 @@ $('winMin').addEventListener('click', () => window.watch.windowControl('minimize
 $('winMax').addEventListener('click', () => window.watch.windowControl('maximize'));
 $('winClose').addEventListener('click', () => window.watch.windowControl('close'));
 
+// A red bar on the stage while two agents edit the same file.
+function renderCollisions(list) {
+  const bar = $('collisionBar');
+  bar.hidden = !list.length;
+  const html = list
+    .slice(0, 3)
+    .map((c) => {
+      const who = [...new Set(c.sessions.map((x) => agentOf(x.agent).label))];
+      const names = who.length > 1 ? who.join(' + ') : `${c.sessions.length} ${who[0]} sessions`;
+      return `<button data-open="${esc(c.sessions[0].id)}" title="${esc(c.file)}\n${c.sessions.map((x) => esc(x.title)).join('\n')}"><b>⚠ ${esc(names)}</b> both editing <code>${esc(c.name)}</code></button>`;
+    })
+    .join('');
+  if (bar._html !== html) bar.innerHTML = bar._html = html;
+}
+$('collisionBar').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-open]');
+  if (b) openDrawer(b.dataset.open);
+});
+
 function onSnapshot(snap) {
   state.snap = snap;
   Colony.sync(snap.sessions);
+  Colony.setCollisions(snap.collisions);
+  renderCollisions(snap.collisions || []);
   renderKpis();
   renderBoard();
   if (!$('taskFolder').options.length || $('taskFolder').value === '') fillFolderSelect($('taskFolder'));

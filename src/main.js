@@ -15,7 +15,7 @@ const DEFAULT_SETTINGS = {
   lookbackHours: 72,
   folders: [],
   agents: { claude: true, codex: true, copilot: true, folders: true },
-  notify: { finished: true, attention: true },
+  notify: { finished: true, attention: true, collision: true },
   closeToTray: true,
 };
 
@@ -77,10 +77,12 @@ function start() {
     updateTray(snap.counts);
   });
   monitor.on('transition', notifyTransition);
+  monitor.on('collision', notifyCollision);
   monitor.start();
   live.on('update', () => monitor.applyLive(live));
   live.start();
   launcher = new Launcher({ claudeExe: bridge.exe, dataDir: app.getPath('userData') });
+  monitor.teamOf = () => (cowork ? cowork.teamMap() : new Map());
   cowork = new Cowork({ bridge, dataDir: app.getPath('userData'), continueSession: (id, text) => sendToSession(id, text, undefined, { hubOwned: true }) });
   cowork.on('change', () => send('cowork', cowork.state()));
   resources.on('sample', () => send('telemetry', telemetry()));
@@ -288,6 +290,16 @@ function notifyTransition({ session, from, to }) {
   }
   const n = new Notification({ title, body: body.slice(0, 220), icon: statusIcon(to, 64), silent: to !== 'attention' });
   n.on('click', () => showWindow(session.id));
+  n.show();
+}
+
+function notifyCollision(c) {
+  if (!Notification.isSupported() || settings.notify.collision === false) return;
+  const who = [...new Set(c.sessions.map((x) => AGENT_LABELS[x.agent] || x.agent))];
+  const title = who.length > 1 ? `${who.join(' and ')} are both editing ${c.name}` : `Two ${who[0]} sessions are both editing ${c.name}`;
+  const body = c.sessions.map((x) => `${AGENT_LABELS[x.agent] || x.agent}: ${x.title}`).join('\n');
+  const n = new Notification({ title, body: body.slice(0, 220), icon: statusIcon('attention', 64) });
+  n.on('click', () => showWindow(c.sessions[0].id));
   n.show();
 }
 
