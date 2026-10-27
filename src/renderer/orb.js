@@ -12,6 +12,12 @@ const Orb = (() => {
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const TAU = Math.PI * 2;
   const TOP = -Math.PI / 2;
+  const AGENT_INK = {
+    claude: '180,83,42',
+    codex: '42,111,99',
+    copilot: '75,63,143',
+    ollama: '61,90,128',
+  };
 
   const MODES = {
     working: { speed: 0.6, amp: 0.07, smoke: 1, tendrils: 1 },
@@ -56,7 +62,7 @@ const Orb = (() => {
     o.amp += (m.amp * (1 + energy * 0.7) - o.amp) * 0.05;
     o.swell *= 0.94; // feeding bump decays
     const t = o.clock;
-    const accent = s.collaborating ? '37,163,74' : s.mode === 'attention' ? '196,58,38' : '10,10,10';
+    const accent = AGENT_INK[s.agent] || '10,10,10';
 
     // Mass grows with how much the agent has fed it this task.
     const mass = Math.min(1, Math.log2(1 + (s.mass || 0)) / 6);
@@ -93,6 +99,22 @@ const Orb = (() => {
     blobPath(ctx, cx, cy, R, o.amp, t, 0);
     ctx.fillStyle = g;
     ctx.fill();
+
+    // The agent initial lives inside the alien core; the body itself carries
+    // the agent's color so spheres are recognizable even without labels.
+    const initial = String(s.agent || '?').slice(0, 1).toUpperCase();
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `800 ${Math.max(8, Math.min(19, R * 0.72))}px "Segoe UI Variable Text", "Segoe UI", sans-serif`;
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.strokeText(initial, cx, cy + R * 0.03);
+    ctx.fillStyle = 'rgba(255,255,255,0.96)';
+    ctx.shadowColor = 'rgba(0,0,0,0.4)';
+    ctx.shadowBlur = Math.max(2, R * 0.16);
+    ctx.fillText(initial, cx, cy + R * 0.03);
+    ctx.restore();
 
     if (!o.small && o.ring) logogram(o, s.progress, cx, cy, S, t, now, accent);
     return R;

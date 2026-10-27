@@ -388,7 +388,7 @@ function renderTalk() {
         : busyElsewhere
         ? 'busy in another window — send once it finishes'
         : sum && sum.live
-          ? `open in another window · your message runs as a separate copy · mode: ${d.permissionMode || 'auto'}`
+          ? `open in another window · message goes into this existing conversation · mode: ${d.permissionMode || 'auto'}`
           : `mode: ${d.permissionMode || 'auto'} · same permissions as the session`;
   $('talkSend').disabled = !t.can || (busyElsewhere && !t.busy);
   $('talkLog').scrollTop = $('talkLog').scrollHeight;

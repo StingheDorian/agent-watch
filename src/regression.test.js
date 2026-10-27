@@ -4,11 +4,506 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Bridge } = require('./core/bridge');
+const { BrowserControl } = require('./core/browser-control');
 const { Monitor, ADAPTERS } = require('./core/monitor');
 const { Session } = require('./core/session');
 const { Cowork } = require('./core/cowork');
+const { Review } = require('./core/review');
 const { LineTail } = require('./core/tail');
 const zlib = require('zlib');
+const { execFileSync } = require('child_process');
+
+test('task review Undo restores only unchanged task files in a clean Git repo', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-review-test-'));
+  try {
+    const runGit = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' });
+    runGit('init', '-q');
+    runGit('config', 'user.email', 'review-test@example.invalid');
+    runGit('config', 'user.name', 'Review Test');
+    runGit('config', 'core.autocrlf', 'false');
+    fs.writeFileSync(path.join(root, 'app.txt'), 'before\n');
+    runGit('add', 'app.txt');
+    runGit('commit', '-qm', 'baseline');
+
+    const snapshot = Review.prepare(root);
+    assert.equal(snapshot.pending, true);
+    fs.writeFileSync(path.join(root, 'app.txt'), 'agent change\n');
+    const review = Review.finish(snapshot, [path.join(root, 'app.txt')]);
+    assert.equal(review.available, true);
+    assert.equal(Review.undo(review), 1);
+    assert.equal(fs.readFileSync(path.join(root, 'app.txt'), 'utf8'), 'before\n');
+
+    const guarded = Review.prepare(root);
+    fs.writeFileSync(path.join(root, 'app.txt'), 'agent change again\n');
+    const guardedReview = Review.finish(guarded, [path.join(root, 'app.txt')]);
+    fs.writeFileSync(path.join(root, 'app.txt'), 'user changed it afterward\n');
+    assert.throws(() => Review.undo(guardedReview), /changed after the task/);
+    assert.equal(fs.readFileSync(path.join(root, 'app.txt'), 'utf8'), 'user changed it afterward\n');
+
+    fs.writeFileSync(path.join(root, 'app.txt'), 'before\n');
+    const coworkBase = Review.prepare(root);
+    fs.writeFileSync(path.join(root, 'app.txt'), 'task change for cowork\n');
+    const coworkReview = Review.finish(coworkBase, [path.join(root, 'app.txt')]);
+    const cowork = new Cowork({ bridge: {}, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-cowork-review-')), continueSession() {} });
+    cowork.save = () => {};
+    cowork.tasks = [{ id: 'review-task', status: 'review', review: coworkReview, updatedAt: Date.now() }];
+    assert.equal(cowork.undoTask('review-task'), 1);
+    assert.equal(cowork.tasks[0].status, 'done');
+    assert.equal(cowork.tasks[0].review.decision, 'undone');
+    assert.equal(fs.readFileSync(path.join(root, 'app.txt'), 'utf8'), 'before\n');
+
+    fs.writeFileSync(path.join(root, 'app.txt'), 'pre-existing user edit\n');
+    assert.equal(Review.prepare(root).available, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Mission tasks and Room messages stay linked to their mission', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-mission-test-'));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-mission-folder-'));
+  let runId = 0;
+  const bridge = { start: () => `task-run-${++runId}`, stop() {} };
+  const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+  cowork.save = () => {};
+  const mission = cowork.createSpace({ name: 'Test mission', goal: 'Ship the feature', cwd, agents: ['claude', 'codex'] });
+  const task = cowork.addTask({ prompt: 'Implement it', cwd, kind: 'work', agents: mission.agents, missionId: mission.id });
+  assert.equal(task.missionId, mission.id);
+  assert.equal(cowork.state().spaces[0].phase, 'ready');
+
+  cowork.roomSay('Discuss the mission', mission.agents, 0, mission.id);
+  cowork.room.busy.codex = true;
+  assert.equal(cowork.state().spaces[0].phase, 'discussing');
+  cowork.room.busy.codex = false;
+  cowork.room.busy.claude = false;
+  assert.equal(cowork.room.messages[0].missionId, mission.id);
+  cowork.onEvent({ sessionId: 'task-run-2', kind: 'reply', text: 'Start with a small milestone.' });
+  assert.equal(cowork.room.messages.at(-1).missionId, mission.id);
+  cowork.runTask(task.id);
+  assert.equal(cowork.state().spaces[0].phase, 'working');
+  for (const run of task.runs) cowork.onEvent({ sessionId: run.key, kind: 'closed', code: 0 });
+  assert.equal(cowork.state().spaces[0].phase, 'review');
+  cowork.moveTask(task.id, 'done');
+  assert.equal(cowork.state().spaces[0].phase, 'done');
+});
+
+test('Room keeps its title, shared direction and explicitly granted work folders', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-test-'));
+  const folderA = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-a-'));
+  const folderB = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-b-'));
+  const started = [];
+  const stopped = [];
+  const bridge = { start: (opts) => (started.push(opts), `room-${started.length}`), stop: (key) => stopped.push(key) };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.updateRoom({ title: 'Design Room', direction: 'Ship a reliable feature', folders: [folderA, folderB], allowScripts: true, allowBrowser: true });
+    cowork.roomSay('Review these changes', ['claude', 'codex', 'ollama'], -1);
+    assert.equal(cowork.room.title, 'Design Room');
+    assert.equal(cowork.room.direction, 'Ship a reliable feature');
+    assert.equal(cowork.room.auto.infinite, true);
+    assert.equal(started[0].kind, 'work');
+    assert.equal(started[0].cwd, fs.realpathSync(folderA));
+    assert.deepEqual(started[0].addDirs, [fs.realpathSync(folderB)]);
+    assert.equal(started.find((opts) => opts.agent === 'ollama').allowScripts, true);
+    assert.ok(started.every((opts) => opts.allowBrowser));
+    assert.match(started[0].text, /Ship a reliable feature/);
+    cowork.room.sessions.claude = 'claude:room-session';
+    cowork.routes.set('room-1', { type: 'room', agent: 'claude' });
+    cowork.updateRoom({ folders: [folderB] });
+    assert.deepEqual(stopped, ['room-1', 'room-2', 'room-3']);
+    assert.deepEqual(cowork.room.sessions, {});
+    assert.deepEqual(cowork.room.folders, [fs.realpathSync(folderB)]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folderA, { recursive: true, force: true });
+    fs.rmSync(folderB, { recursive: true, force: true });
+  }
+});
+
+test('Room browser permission is passed to all participants and revocation cancels pending requests', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-browser-'));
+  const started = [];
+  const stopped = [];
+  let cancelledApprovals = 0;
+  const bridge = { start: (opts) => (started.push(opts), `browser-room-${started.length}`), stop: (key) => stopped.push(key) };
+  try {
+    const cowork = new Cowork({ bridge, browserControl: { reset: () => cancelledApprovals++ }, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.updateRoom({ allowBrowser: true });
+    cowork.roomSay('Search public docs', ['claude', 'codex', 'ollama'], 0);
+    assert.ok(started.every((start) => start.allowBrowser));
+    cowork.routes.set('browser-room-1', { type: 'room', agent: 'claude' });
+    cowork.routes.set('browser-room-2', { type: 'room', agent: 'codex' });
+    cowork.routes.set('browser-room-3', { type: 'room', agent: 'ollama' });
+    cowork.updateRoom({ allowBrowser: false });
+    assert.equal(cancelledApprovals, 2);
+    assert.equal(stopped.length, 3);
+    assert.equal(cowork.room.allowBrowser, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Browser approvals are one-shot and personal entry details are never written to disk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-browser-approval-'));
+  const resolutions = [];
+  try {
+    const browserControl = { resolveApproval: (id, approved) => (resolutions.push({ id, approved }), true), cancelApprovals() {} };
+    const cowork = new Cowork({ bridge: {}, browserControl, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.requestBrowserApproval({ id: 'personal-1', agent: 'claude', category: 'personal-input', description: 'Enter email', value: 'person@example.invalid', ts: Date.now() });
+    assert.equal(cowork.state().room.browserApprovals[0].value, 'person@example.invalid');
+    cowork.flushSave();
+    const saved = fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8');
+    assert.doesNotMatch(saved, /personal-1|person@example\.invalid/);
+    cowork.resolveBrowserApproval('personal-1', true);
+    assert.deepEqual(resolutions, [{ id: 'personal-1', approved: true }]);
+    assert.deepEqual(cowork.state().room.browserApprovals, []);
+    assert.throws(() => cowork.resolveBrowserApproval('personal-1', true), /expired/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Room conversation autosaves and explicit Save Room flushes immediately', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-save-'));
+  try {
+    const cowork = new Cowork({ bridge: { stop() {} }, dataDir: dir, continueSession() {} });
+    cowork.updateRoom({ title: 'Saved Room', direction: 'Keep the notes' });
+    cowork.roomSay('Remember this conversation', [], 0);
+    await new Promise((resolve) => setTimeout(resolve, 360));
+    const autosaved = JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8'));
+    assert.equal(autosaved.room.messages.at(-1).text, 'Remember this conversation');
+    assert.ok(autosaved.room.savedAt > 0);
+
+    cowork.room.messages.push({ id: 'manual-entry', from: 'you', text: 'Save immediately', ts: Date.now() });
+    const savedAt = cowork.saveRoom();
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8'));
+    assert.equal(saved.room.messages.at(-1).text, 'Save immediately');
+    assert.equal(saved.room.title, 'Saved Room');
+    assert.equal(saved.room.direction, 'Keep the notes');
+    assert.equal(saved.room.savedAt, savedAt);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('saved Room mission text migrates to the shared direction field', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-migrate-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'cowork.json'), JSON.stringify({ room: { mission: 'Old Room brief', messages: [] } }));
+    const cowork = new Cowork({ bridge: {}, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    assert.equal(cowork.room.direction, 'Old Room brief');
+    assert.equal(Object.hasOwn(cowork.room, 'mission'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Room presents Ollama script requests and resolves each decision once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-approval-'));
+  const decisions = [];
+  try {
+    const bridge = { resolveProjectScriptApproval: (id, approved) => (decisions.push({ id, approved }), true), stop() {} };
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.onRoomEvent('ollama', { kind: 'script-approval-required', approvalId: 'request-1', script: 'test', folder: dir, ts: Date.now() });
+    assert.deepEqual(cowork.state().room.scriptApprovals.map(({ id, script }) => ({ id, script })), [{ id: 'request-1', script: 'test' }]);
+    cowork.resolveScriptApproval('request-1', true);
+    assert.deepEqual(decisions, [{ id: 'request-1', approved: true }]);
+    assert.deepEqual(cowork.state().room.scriptApprovals, []);
+    assert.throws(() => cowork.resolveScriptApproval('request-1', true), /expired/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Room displays streamed Ollama text and replaces it with the final reply once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-stream-'));
+  try {
+    const cowork = new Cowork({ bridge: { stop() {} }, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.room.turn = 1;
+    cowork.onRoomEvent('ollama', { kind: 'reply-delta', sessionId: 'room-stream', text: 'first part' });
+    assert.equal(cowork.room.messages.at(-1).text, 'first part');
+    cowork.onRoomEvent('ollama', { kind: 'reply-delta', sessionId: 'room-stream', text: ' second part' });
+    cowork.onRoomEvent('ollama', { kind: 'reply', sessionId: 'room-stream', text: 'first part second part' });
+    const replies = cowork.room.messages.filter((message) => message.from === 'ollama');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].text, 'first part second part');
+    assert.equal(Object.hasOwn(replies[0], 'streamed'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Room Ollama token deltas avoid full Cowork change broadcasts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-delta-'));
+  try {
+    const cowork = new Cowork({ bridge: { stop() {} }, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    let changes = 0;
+    const deltas = [];
+    cowork.on('change', () => changes++);
+    cowork.on('room-delta', (delta) => deltas.push(delta));
+    cowork.room.turn = 2;
+    cowork.onRoomEvent('ollama', { kind: 'reply-delta', sessionId: 'smooth-stream', text: 'hello' });
+    cowork.onRoomEvent('ollama', { kind: 'reply-delta', sessionId: 'smooth-stream', text: ' world' });
+    assert.equal(changes, 0);
+    assert.deepEqual(deltas.map((delta) => delta.text), ['hello', 'hello world']);
+    assert.equal(deltas[0].id, deltas[1].id);
+    assert.equal(cowork.state().room.messages.at(-1).text, 'hello world');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Ollama stream chunks do not invalidate the full monitored detail view', () => {
+  const monitor = new Monitor({ agents: { ollama: true } });
+  monitor.ollamaEvent({ sessionId: 'run-1', agent: 'ollama', kind: 'started', raw: 'ollama:run-1' });
+  const session = monitor.hubSessions.get('ollama:run-1');
+  const version = session.version;
+  monitor.ollamaEvent({ sessionId: 'run-1', agent: 'ollama', kind: 'reply-delta', text: 'token' });
+  assert.equal(session.lastReply, 'token');
+  assert.equal(session.version, version);
+  monitor.ollamaEvent({ sessionId: 'run-1', agent: 'ollama', kind: 'reply', text: 'token reply' });
+  assert.ok(session.version > version);
+});
+
+test('Ollama emits generated text before the response finishes', async () => {
+  const bridge = new Bridge();
+  const events = [];
+  let release;
+  bridge.ollamaModel = async () => 'test-model';
+  bridge.requestOllama = async (_model, _history, _tools, handle) => {
+    handle.onText('This is a live');
+    return new Promise((resolve) => {
+      release = () => resolve({ role: 'assistant', content: 'This is a live response.' });
+    });
+  };
+  bridge.on('event', (event) => events.push(event));
+  bridge.ollamaChat({ key: 'stream', conv: 'stream', text: 'Say hello.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(events.some((event) => event.kind === 'reply-delta' && event.text === 'This is a live'));
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(events.some((event) => event.kind === 'reply' && event.text === 'This is a live response.'));
+});
+
+test('Ollama Room model selection overrides the loaded model and rejects missing models', async () => {
+  const bridge = new Bridge();
+  bridge.ollamaModels = async () => [{ name: 'qwen3-coder:30b' }, { name: 'qwen2.5-coder:7b' }];
+  assert.equal(await bridge.ollamaModel('qwen3-coder:30b'), 'qwen3-coder:30b');
+  await assert.rejects(bridge.ollamaModel('missing:model'), /not installed/);
+
+  let requestedModel;
+  bridge.ollamaModel = async (selected) => selected;
+  bridge.requestOllama = async (model) => {
+    requestedModel = model;
+    return { role: 'assistant', content: 'Ready.' };
+  };
+  await new Promise((resolve, reject) => {
+    const onEvent = (event) => {
+      if (event.kind === 'closed') {
+        bridge.off('event', onEvent);
+        resolve();
+      }
+      if (event.kind === 'error') {
+        bridge.off('event', onEvent);
+        reject(new Error(event.text));
+      }
+    };
+    bridge.on('event', onEvent);
+    bridge.ollamaChat({ key: 'model-selection', conv: 'model-selection', config: { model: 'qwen3-coder:30b' }, text: 'Hello.' });
+  });
+  assert.equal(requestedModel, 'qwen3-coder:30b');
+});
+
+test('Room Ollama model preference is passed to new and resumed conversations', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-room-model-'));
+  const started = [];
+  const configs = [];
+  let continuation;
+  const bridge = {
+    start: (opts) => (started.push(opts), `room-model-${started.length}`),
+    setOllamaConversationConfig: (_session, _conv, config) => configs.push(config),
+    stop() {},
+  };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession: (_id, text) => (continuation = text) });
+    cowork.save = () => {};
+    cowork.updateRoom({ ollamaModel: 'qwen3-coder:30b' });
+    cowork.roomSay('Use the stronger model', ['ollama'], 0);
+    assert.equal(started[0].model, 'qwen3-coder:30b');
+
+    cowork.room.sessions.ollama = 'ollama:existing';
+    cowork.room.busy = {};
+    cowork.roomSay('Continue with it', ['ollama'], 0);
+    assert.equal(configs.at(-1).model, 'qwen3-coder:30b');
+    assert.match(continuation, /Continue with it/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Ollama project scripts require one-time user approval before execution', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-script-test-'));
+  try {
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'node -e "console.log(\'tests passed\')"', start: 'node -e "console.log(\'not allowed\')"' } }));
+    const bridge = new Bridge();
+    const folder = { cwd: root, folders: [{ name: 'project', path: root }] };
+    assert.equal(bridge.ollamaToolDefinitions({ ...folder, allowScripts: false }).some((tool) => tool.function.name === 'run_project_script'), false);
+    await assert.rejects(bridge.ollamaTool('run_project_script', { script: 'test' }, folder), /disabled/);
+    const enabled = { ...folder, allowScripts: true };
+    const available = await bridge.ollamaTool('list_project_scripts', {}, enabled);
+    assert.match(available, /test/);
+    assert.doesNotMatch(available, /start/);
+    await assert.rejects(bridge.ollamaTool('run_project_script', { script: 'test' }, enabled), /approved by the user/);
+
+    bridge.ollamaConfigs.set('script-test', enabled);
+    const handle = { conv: 'script-test', cancelled: false, pendingApprovals: new Set() };
+    let request;
+    bridge.once('event', (event) => { request = event; });
+    const pending = bridge.runApprovedProjectScript({ sessionId: 'room-run', handle, root, script: 'test' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(request.kind, 'script-approval-required');
+    assert.equal(request.script, 'test');
+    assert.equal(bridge.pendingScriptApprovals.size, 1);
+    assert.equal(bridge.resolveProjectScriptApproval(request.approvalId, true), true);
+    const result = await pending;
+    assert.match(result, /Exit code: 0/);
+    assert.match(result, /tests passed/);
+
+    let denied;
+    bridge.once('event', (event) => { denied = event; });
+    const declined = bridge.runApprovedProjectScript({ sessionId: 'room-run', handle, root, script: 'test' });
+    await new Promise((resolve) => setImmediate(resolve));
+    bridge.resolveProjectScriptApproval(denied.approvalId, false);
+    assert.match(await declined, /User declined/);
+    assert.equal(bridge.pendingScriptApprovals.size, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('work CLI conversations retain multiple folder grants on start and resume', () => {
+  const bridge = new Bridge();
+  const folders = [
+    fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-grant-a-')),
+    fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-grant-b-')),
+  ];
+  try {
+    let call;
+    bridge.exe = 'claude-test';
+    bridge.spawnRun = (opts) => { call = opts; if (opts.onId) opts.onId('12345678-1234-4234-8234-123456789abc'); };
+    bridge.start({ agent: 'claude', kind: 'work', cwd: folders[0], addDirs: [folders[1]], text: 'Discuss with access' });
+    assert.ok(call.args.includes('--add-dir'));
+    assert.ok(call.args.includes(fs.realpathSync(folders[1])));
+    const claudeId = '12345678-1234-4234-8234-123456789abc';
+    assert.deepEqual(bridge.hub[`claude:${claudeId}`].workFolders, folders.map((folder) => fs.realpathSync(folder)));
+    bridge.send({ agent: 'claude', sessionId: `claude:${claudeId}`, cwd: folders[0], text: 'Continue with access', mode: 'auto' });
+    assert.ok(call.args.includes('--resume'));
+    assert.ok(call.args.includes(fs.realpathSync(folders[1])));
+
+    bridge.codexExe = 'codex-test';
+    bridge.spawnRun = (opts) => { call = opts; };
+    bridge.start({ agent: 'codex', kind: 'work', cwd: folders[0], addDirs: [folders[1]], text: 'Work here' });
+    assert.ok(call.args.includes('--add-dir'));
+    assert.ok(call.args.includes(fs.realpathSync(folders[1])));
+    const codexId = '22345678-1234-4234-8234-123456789abc';
+    bridge.remember(`codex:${codexId}`, 'work', folders.map((folder) => fs.realpathSync(folder)));
+    bridge.send({ agent: 'codex', sessionId: `codex:${codexId}`, threadId: codexId, cwd: folders[0], text: 'Continue here' });
+    assert.ok(call.args.includes('resume'));
+    assert.ok(call.args.includes(fs.realpathSync(folders[1])));
+  } finally {
+    folders.forEach((folder) => fs.rmSync(folder, { recursive: true, force: true }));
+  }
+});
+
+test('Room browser MCP is injected into Claude and Codex chats and resumes only when enabled', () => {
+  const bridge = new Bridge();
+  bridge.exe = 'claude-test';
+  bridge.codexExe = 'codex-test';
+  bridge.setBrowserIntegration({
+    configForAgent: () => ({ command: 'node.exe', args: ['C:/Agent Watch/browser-mcp.js'], env: { AGENT_WATCH_BROWSER_TOKEN: 'test-token' } }),
+    request() {},
+  });
+  let call;
+  bridge.spawnRun = (opts) => { call = opts; if (opts.onId) opts.onId('12345678-1234-4234-8234-123456789abc'); };
+  bridge.start({ agent: 'claude', kind: 'chat', allowBrowser: true, text: 'Find current documentation' });
+  const claudeConfig = JSON.parse(call.args[call.args.indexOf('--mcp-config') + 1]);
+  assert.ok(call.args.includes('--strict-mcp-config'));
+  assert.equal(claudeConfig.mcpServers.agent_watch_browser.env.AGENT_WATCH_BROWSER_TOKEN, 'test-token');
+  const claudeId = '12345678-1234-4234-8234-123456789abc';
+  assert.equal(bridge.hub[`claude:${claudeId}`].browserEnabled, true);
+  bridge.send({ agent: 'claude', sessionId: `claude:${claudeId}`, text: 'Open the source' });
+  assert.ok(call.args.includes('--resume'));
+  assert.ok(call.args.includes('--mcp-config'));
+
+  bridge.spawnRun = (opts) => { call = opts; if (opts.onId) opts.onId('22345678-1234-4234-8234-123456789abc'); };
+  bridge.start({ agent: 'codex', kind: 'chat', allowBrowser: true, text: 'Search public docs' });
+  assert.ok(call.args.some((arg) => String(arg).includes('mcp_servers.agent_watch_browser')));
+  assert.ok(!call.args.includes('mcp_servers={}'));
+  const codexId = '22345678-1234-4234-8234-123456789abc';
+  bridge.spawnRun = (opts) => { call = opts; };
+  bridge.send({ agent: 'codex', sessionId: `codex:${codexId}`, threadId: codexId, text: 'Read the page' });
+  assert.ok(call.args.includes('resume'));
+  assert.ok(call.args.some((arg) => String(arg).includes('mcp_servers.agent_watch_browser')));
+});
+
+test('Ollama browser tools are available in Room chat without granting any workspace files', async () => {
+  const bridge = new Bridge();
+  const calls = [];
+  bridge.setBrowserIntegration({ configForAgent() {}, request: async (request) => (calls.push(request), 'public page text') });
+  const tools = bridge.ollamaToolDefinitions({ cwd: null, allowBrowser: true });
+  assert.ok(tools.some((tool) => tool.function.name === 'browser_search'));
+  assert.equal(tools.some((tool) => tool.function.name === 'read_file'), false);
+  const result = await bridge.ollamaTool('browser_search', { query: 'public standards' }, { cwd: null, allowBrowser: true });
+  assert.equal(result, 'public page text');
+  assert.deepEqual(calls, [{ agent: 'ollama', action: 'search', args: { query: 'public standards' } }]);
+});
+
+test('browser MCP server uses newline JSON-RPC and marks personal-entry tool input', () => {
+  const server = path.join(__dirname, 'core', 'browser-mcp.js');
+  const input = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+  ].join('\n') + '\n';
+  const output = execFileSync(process.execPath, [server], { input, encoding: 'utf8', env: { ...process.env, AGENT_WATCH_BROWSER_ENDPOINT: 'http://127.0.0.1:1', AGENT_WATCH_BROWSER_TOKEN: 'test-token' } });
+  const messages = output.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.equal(messages[0].result.serverInfo.name, 'agent-watch-browser');
+  const typeTool = messages[1].result.tools.find((tool) => tool.name === 'browser_type');
+  assert.ok(typeTool.inputSchema.properties.sensitive);
+  assert.ok(typeTool.description.includes('sensitive=true'));
+});
+
+test('browser MCP server speaks newline JSON-RPC and exposes sensitive-entry approval', () => {
+  const server = path.join(__dirname, 'core', 'browser-mcp.js');
+  const input = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+  ].join('\n') + '\n';
+  const output = execFileSync(process.execPath, [server], { input, encoding: 'utf8', env: { ...process.env, AGENT_WATCH_BROWSER_ENDPOINT: 'http://127.0.0.1:1', AGENT_WATCH_BROWSER_TOKEN: 'test-token' } });
+  const messages = output.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.equal(messages[0].result.serverInfo.name, 'agent-watch-browser');
+  const typeTool = messages[1].result.tools.find((tool) => tool.name === 'browser_type');
+  assert.ok(typeTool.inputSchema.properties.sensitive);
+  assert.ok(typeTool.description.includes('sensitive=true'));
+});
+
+test('isolated browser blocks private/non-HTTPS targets and detects personal fields', async () => {
+  const browser = new BrowserControl();
+  await assert.rejects(browser.isPublicHttps('http://example.com'), /HTTPS/);
+  await assert.rejects(browser.isPublicHttps('https://user:pass@example.com'), /embedded credentials/);
+  await assert.rejects(browser.isPublicHttps('https://127.0.0.1'), /Private and reserved/);
+  await assert.rejects(browser.isPublicHttps('https://localhost'), /Private and local/);
+  assert.equal(browser.sensitiveField({ type: 'password' }, 'anything'), true);
+  assert.equal(browser.sensitiveField({ type: 'email', label: 'Email address' }, 'person@example.invalid'), true);
+  assert.equal(browser.sensitiveField({ type: 'text', label: 'Search' }, 'public libraries'), false);
+  assert.equal(browser.sensitiveField({ type: 'text', label: 'Message' }, 'code', true), true);
+});
 
 test('Ollama chats isolate history, workspace grants and follow-ups', async () => {
   const bridge = new Bridge();
@@ -38,6 +533,21 @@ test('Ollama chats isolate history, workspace grants and follow-ups', async () =
   assert.equal(monitor.detail(started[0].raw).lastPrompt, 'continue work');
   assert.equal(monitor.detail(started[1].raw).lastPrompt, 'plain chat');
   assert.equal(monitor.detail(started[0].raw).status.key, 'finished');
+});
+
+test('hub follow-ups to idle VS Code Claude chats resume the same transcript', () => {
+  const bridge = new Bridge();
+  const id = '12345678-1234-4234-8234-123456789abc';
+  bridge.exe = 'claude-test';
+  bridge.hub[`claude:${id}`] = { kind: 'work' };
+  let call;
+  bridge.spawnRun = (opts) => { call = opts; };
+  bridge.send({ sessionId: `claude:${id}`, agent: 'claude', cwd: process.cwd(), text: 'Continue here', mode: 'auto', live: { kind: 'foreground', status: 'idle' } });
+  assert.equal(call.key, `claude:${id}`);
+  assert.equal(call.requestedId, id);
+  assert.ok(call.args.includes('--resume'));
+  assert.ok(call.args.includes(id));
+  assert.equal(call.args.includes('--fork-session'), false);
 });
 
 test('monitor admits new sessions at capacity and keeps active sessions', () => {

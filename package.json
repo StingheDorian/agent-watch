@@ -6,10 +6,53 @@
   "private": true,
   "scripts": {
     "start": "electron .",
+    "dist:win": "electron-builder --win nsis",
+    "pack:win": "electron-builder --win dir",
     "check": "node src/selftest.js",
     "test": "node --test src/regression.test.js"
   },
+  "build": {
+    "appId": "com.agentwatch.desktop",
+    "productName": "Agent Watch",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "!src/core/ps/**",
+      "package.json",
+      "README.md"
+    ],
+    "extraResources": [
+      {
+        "from": "src/core/ps",
+        "to": "ps"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "Agent-Watch-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Agent Watch",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
+    }
+  },
   "devDependencies": {
-    "electron": "^38.8.6"
+    "electron": "^38.8.6",
+    "electron-builder": "^26.18.0"
   }
 }

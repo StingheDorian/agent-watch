@@ -39,7 +39,9 @@ const Backdrop = (() => {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
 
-    ctx.fillStyle = '#f6f5f1';
+    const theme = document.documentElement.dataset.theme;
+    const dark = theme === 'dark' || theme === 'system-dark' || theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches;
+    ctx.fillStyle = dark ? '#15191f' : '#f6f5f1';
     ctx.fillRect(0, 0, w, h);
 
     // Slow ink haze, like diluted ink settling in water.

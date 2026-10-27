@@ -8,7 +8,7 @@
 // Conversations started here come in two kinds:
 //   chat — no access to anything: Claude gets no tools and no MCP servers,
 //          Codex runs in a read-only sandbox in an empty folder.
-//   work — a real agent in a folder you pick, with normal permissions.
+//   work — a real agent scoped to the folder or folders you explicitly pick.
 
 const fs = require('fs');
 const os = require('os');
@@ -19,8 +19,12 @@ const http = require('http');
 const https = require('https');
 const dns = require('dns').promises;
 const net = require('net');
+const { randomUUID } = require('crypto');
 
 const OLLAMA = { host: '127.0.0.1', port: 11434 };
+const OLLAMA_MAX_VRAM_GB = 13;
+const OLLAMA_VRAM_RESERVE_GB = 1.5; // KV cache and compute buffers
+const PROJECT_SCRIPT = /^(test|check|lint|typecheck|build)(:[A-Za-z0-9:_-]+)?$/i;
 
 const SAFE_MODES = new Set(['auto', 'acceptEdits', 'manual', 'plan', 'dontAsk']);
 
@@ -74,6 +78,17 @@ function findCodex() {
 }
 
 class Bridge extends EventEmitter {
+  // The desktop app moves codex.exe into a new versioned folder on update; re-resolve when the cached path vanishes.
+  get codexExe() {
+    if (this._codexExe && !path.isAbsolute(this._codexExe)) return this._codexExe;
+    if (!this._codexExe || !fs.existsSync(this._codexExe)) this._codexExe = findCodex();
+    return this._codexExe;
+  }
+
+  set codexExe(value) {
+    this._codexExe = value;
+  }
+
   constructor() {
     super();
     this.exe = findClaude(); // also used by the launcher and live status
@@ -82,6 +97,9 @@ class Bridge extends EventEmitter {
     this.hub = {}; // conversations started here: key -> { kind: 'chat' | 'work' }
     this.ollamaConfigs = new Map(); // conversation key -> explicitly granted workspace capabilities
     this.ollamaBusy = new Set(); // conversation keys with a request in flight
+    this.pendingScriptApprovals = new Map(); // one-time, user-confirmed project script requests
+    this.browserConfig = null;
+    this.browserRequest = null;
     this.dataDir = null;
     this.seq = 0;
   }
@@ -95,12 +113,23 @@ class Bridge extends EventEmitter {
     }
   }
 
+  setBrowserIntegration({ configForAgent, request }) {
+    this.browserConfig = configForAgent || null;
+    this.browserRequest = request || null;
+  }
+
+  setOllamaConversationConfig(sessionId, conv, config) {
+    const folders = (config.folders || []).map((folder, index) => ({ name: `${index + 1}. ${path.basename(folder)}`, path: fs.realpathSync(folder) }));
+    const key = `${sessionId}:${conv || 'direct'}`;
+    this.ollamaConfigs.set(key, { cwd: folders[0]?.path || null, folders, allowWeb: !!config.allowWeb, allowScripts: !!config.allowScripts, allowBrowser: !!config.allowBrowser, model: config.model || 'auto' });
+  }
+
   hubFile() {
     return path.join(this.dataDir || os.tmpdir(), 'hub-conversations.json');
   }
 
-  remember(key, kind) {
-    this.hub[key] = { kind, at: Date.now() };
+  remember(key, kind, workFolders = [], browserEnabled = false) {
+    this.hub[key] = { kind, workFolders, browserEnabled: !!browserEnabled, at: Date.now() };
     try {
       fs.writeFileSync(this.hubFile(), JSON.stringify(this.hub, null, 2));
     } catch {}
@@ -126,16 +155,20 @@ class Bridge extends EventEmitter {
 
   // ---- start a new conversation ------------------------------------------------
 
-  start({ agent, kind, cwd, text, conv, allowWeb = false }) {
+  start({ agent, kind, cwd, addDirs = [], text, conv, allowWeb = false, allowScripts = false, allowBrowser = false, model = 'auto' }) {
     if (agent === 'ollama') {
-      // A selected folder is the Ollama workspace grant. Plain chat and Room
-      // conversations never receive file or browser tools.
+      // Workspace folders are explicit grants; plain Room/chat sessions stay
+      // tool-free unless the user has added folders to Room.
       const key = `pending:${Date.now()}:${++this.seq}`;
       const work = kind === 'work';
       if (work && (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) throw new Error('Choose an existing folder to grant Ollama workspace access.');
+      const workFolders = work ? [...new Set([cwd, ...addDirs].map((folder) => {
+        if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('A selected work folder is no longer available.');
+        return fs.realpathSync(folder);
+      }))] : [];
       const sessionId = `ollama:${Date.now()}:${this.seq}`;
       const convKey = `${sessionId}:${conv || 'direct'}`;
-      const config = { cwd: work ? fs.realpathSync(cwd) : null, allowWeb: work && !!allowWeb };
+      const config = { cwd: workFolders[0] || null, folders: workFolders.map((folder, index) => ({ name: `${index + 1}. ${path.basename(folder)}`, path: folder })), allowWeb: work && !!allowWeb, allowScripts: work && !!allowScripts, allowBrowser: !!allowBrowser, model: model || 'auto' };
       this.ollamaConfigs.set(convKey, config);
       this.ollamaBusy.add(convKey); // reserved now, so a follow-up can't slip in first
       const pending = { cancelled: false };
@@ -154,20 +187,31 @@ class Bridge extends EventEmitter {
     if (!text) throw new Error('Type something to start with.');
     const chat = kind !== 'work';
     if (!chat && (!cwd || !fs.existsSync(cwd))) throw new Error('Pick an existing folder for the agent to work in.');
-    const dir = chat ? this.chatDir() : cwd;
+    const workFolders = chat ? [] : [...new Set([cwd, ...addDirs].map((folder) => {
+      if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('A selected work folder is no longer available.');
+      return fs.realpathSync(folder);
+    }))];
+    const dir = chat ? this.chatDir() : workFolders[0];
     const pendingId = `pending:${Date.now()}:${++this.seq}`;
-
     let exe;
     let args;
     if (agent === 'claude') {
       exe = this.exe;
       args = ['-p', '--output-format', 'stream-json', '--verbose'];
-      args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : ['--permission-mode', 'auto']));
+      if (chat && allowBrowser) {
+        const locked = [...CLAUDE_CHAT_LOCKDOWN];
+        const promptAt = locked.indexOf('--append-system-prompt') + 1;
+        locked[promptAt] = 'This is a plain conversation started from the Agent Watch Room. You have no file or shell tools. You may search/read public webpages and interact in the isolated Agent Watch browser. Ask the user before entering any email, password, verification code, or personal data; downloads always require approval.';
+        args.push(...locked);
+      } else args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : ['--permission-mode', 'auto']));
+      for (const folder of workFolders.slice(1)) args.push('--add-dir', folder);
     } else {
       exe = this.codexExe;
-      args = ['exec', '--json', '--skip-git-repo-check', ...(chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write']), '-C', dir, '-'];
+      const lockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write', ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
+      args = ['exec', '--json', '--skip-git-repo-check', ...lockdown, '-C', dir, '-'];
     }
-    this.spawnRun({ key: pendingId, agent, exe, args, cwd: dir, text, onId: (raw) => this.remember(`${agent}:${raw}`, chat ? 'chat' : 'work'), starting: true, kind: chat ? 'chat' : 'work' });
+    if (allowBrowser) this.addBrowserMcp(agent, args);
+    this.spawnRun({ key: pendingId, agent, exe, args, cwd: dir, text, onId: (raw) => this.remember(`${agent}:${raw}`, chat ? 'chat' : 'work', workFolders, allowBrowser), starting: true, kind: chat ? 'chat' : 'work' });
     return pendingId;
   }
 
@@ -186,27 +230,49 @@ class Bridge extends EventEmitter {
 
     if (agent === 'codex') {
       if (!threadId || !/^[0-9a-f-]{36}$/i.test(threadId)) throw new Error('Could not find this conversation’s id.');
-      const kind = (this.hub[`codex:${threadId}`] || {}).kind;
+      const session = this.hub[`codex:${threadId}`] || {};
+      const kind = session.kind;
       const chat = kind === 'chat';
-      const dir = chat ? this.chatDir() : cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-      const args = ['exec', '--json', '--skip-git-repo-check', ...(chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write']), '-C', dir, 'resume', threadId, '-'];
+      const allowBrowser = !!session.browserEnabled;
+      const workFolders = chat ? [] : session.workFolders || (cwd && fs.existsSync(cwd) ? [cwd] : []);
+      const dir = chat ? this.chatDir() : workFolders[0] && fs.existsSync(workFolders[0]) ? workFolders[0] : cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+      const codexLockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write', ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
+      const args = ['exec', '--json', '--skip-git-repo-check', ...codexLockdown, '-C', dir, 'resume', threadId, '-'];
+      if (allowBrowser) this.addBrowserMcp('codex', args);
       return this.spawnRun({ key: sessionId, agent, exe: this.codexExe, args, cwd: dir, text, mode: chat ? 'chat' : 'workspace-write' });
     }
 
     const id = String(sessionId).replace(/^claude:/, '');
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Unknown session id.');
-    const chat = (this.hub[`claude:${id}`] || {}).kind === 'chat';
+    const session = this.hub[`claude:${id}`] || {};
+    const chat = session.kind === 'chat';
+    const allowBrowser = !!session.browserEnabled;
     // Never escalate to bypassPermissions from a side channel.
     const permissionMode = chat ? 'plan' : SAFE_MODES.has(mode) ? mode : 'auto';
     if (live && live.kind === 'background') return this.sendBackground({ sessionId, id, cwd, text, permissionMode, live });
 
     const args = ['-p', '--resume', id, '--output-format', 'stream-json', '--verbose'];
     args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : ['--permission-mode', permissionMode]));
-    // Open in another window (e.g. VS Code): run as an explicit copy rather
-    // than writing into the conversation that window is showing.
-    if (live) args.push('--fork-session');
-    const dir = chat ? this.chatDir() : cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const workFolders = chat ? [] : session.workFolders || [];
+    for (const folder of workFolders.slice(1)) args.push('--add-dir', folder);
+    if (allowBrowser) this.addBrowserMcp('claude', args);
+    // Resume the original transcript so messages from the hub appear in the
+    // same VS Code conversation. The caller blocks sends while it is busy.
+    const dir = chat ? this.chatDir() : workFolders[0] && fs.existsSync(workFolders[0]) ? workFolders[0] : cwd && fs.existsSync(cwd) ? cwd : os.homedir();
     this.spawnRun({ key: sessionId, agent, exe: this.exe, args, cwd: dir, text, mode: permissionMode, requestedId: id });
+  }
+
+  addBrowserMcp(agent, args) {
+    if (!this.browserConfig) throw new Error('The isolated browser service is unavailable.');
+    const config = this.browserConfig(agent);
+    if (agent === 'claude') {
+      args.push('--mcp-config', JSON.stringify({ mcpServers: { agent_watch_browser: config } }));
+      return;
+    }
+    const toml = (value) => JSON.stringify(String(value));
+    const server = `mcp_servers.agent_watch_browser={command=${toml(config.command)},args=[${config.args.map(toml).join(',')}],env={${Object.entries(config.env || {}).map(([key, value]) => `${key}=${toml(value)}`).join(',')}}}`;
+    const commandIndex = args.indexOf('-C');
+    args.splice(commandIndex < 0 ? args.length : commandIndex, 0, '-c', server);
   }
 
   // ---- shared runner -----------------------------------------------------------
@@ -312,7 +378,7 @@ class Bridge extends EventEmitter {
 
   // ---- Ollama: local models over its HTTP API ---------------------------------
 
-  async ollamaModel() {
+  async ollamaModels() {
     const get = (p) =>
       new Promise((resolve) => {
         http.get({ ...OLLAMA, path: p, timeout: 2000 }, (res) => {
@@ -327,6 +393,31 @@ class Bridge extends EventEmitter {
           });
         }).on('error', () => resolve(null));
       });
+    const tags = await get('/api/tags');
+    if (!tags) throw new Error('Ollama isn’t running (nothing answers on port 11434).');
+    return Array.isArray(tags.models) ? tags.models.map((model) => ({ name: model.name, size: model.size, details: model.details || {} })) : [];
+  }
+
+  async ollamaModel(preferred = 'auto') {
+    const get = (p) =>
+      new Promise((resolve) => {
+        http.get({ ...OLLAMA, path: p, timeout: 2000 }, (res) => {
+          let b = '';
+          res.on('data', (d) => (b += d));
+          res.on('end', () => {
+            try {
+              resolve(JSON.parse(b));
+            } catch {
+              resolve(null);
+            }
+          });
+        }).on('error', () => resolve(null));
+      });
+    if (preferred && preferred !== 'auto') {
+      const models = await this.ollamaModels();
+      if (!models.some((model) => model.name === preferred)) throw new Error(`Selected Ollama model “${preferred}” is not installed.`);
+      return preferred;
+    }
     const ps = await get('/api/ps');
     if (ps && ps.models && ps.models[0]) return ps.models[0].name;
     const tags = await get('/api/tags');
@@ -336,17 +427,56 @@ class Bridge extends EventEmitter {
   }
 
   ollamaToolDefinitions(config) {
-    if (!config || !config.cwd) return [];
-    const tools = [
-      { type: 'function', function: { name: 'list_files', description: 'List files and folders inside your granted workspace folder.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative folder path; use . for the root.' } }, required: ['path'] } } },
-      { type: 'function', function: { name: 'read_file', description: 'Read a UTF-8 text file inside your granted workspace folder.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative file path.' } }, required: ['path'] } } },
-      { type: 'function', function: { name: 'write_file', description: 'Create or replace a UTF-8 text file inside your granted workspace folder. You have permission to edit only this selected workspace.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Workspace-relative file path. Parent folder must already exist.' }, content: { type: 'string', description: 'Complete new file contents.' } }, required: ['path', 'content'] } } },
-      { type: 'function', function: { name: 'search_files', description: 'Search text files inside your granted workspace folder for a literal text query.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'Text to search for.' }, path: { type: 'string', description: 'Workspace-relative folder to search; use . for the root.' } }, required: ['query', 'path'] } } },
-    ];
+    if (!config) return [];
+    const folders = config.cwd ? config.folders && config.folders.length ? config.folders : [{ name: path.basename(config.cwd), path: config.cwd }] : [];
+    const folderProperty = folders.length > 1 ? { folder: { type: 'string', enum: folders.map((folder) => folder.name), description: 'Choose one of the explicitly granted workspace folders.' } } : {};
+    const folderRequired = folders.length > 1 ? ['folder'] : [];
+    const schema = (properties, required) => ({ type: 'object', properties: { ...properties, ...folderProperty }, required: [...required, ...folderRequired] });
+    const tools = [];
+    if (config.cwd) tools.push(
+      { type: 'function', function: { name: 'list_files', description: 'List files and folders inside one of the explicitly granted workspace folders.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative folder path; use . for the root.' } }, ['path']) } },
+      { type: 'function', function: { name: 'read_file', description: 'Read a UTF-8 text file inside one of the explicitly granted workspace folders.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative file path.' } }, ['path']) } },
+      { type: 'function', function: { name: 'write_file', description: 'Create or replace a UTF-8 text file only inside an explicitly granted workspace folder.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative file path. Parent folder must already exist.' }, content: { type: 'string', description: 'Complete new file contents.' } }, ['path', 'content']) } },
+      { type: 'function', function: { name: 'search_files', description: 'Search files only inside an explicitly granted workspace folder for a literal text query.', parameters: schema({ query: { type: 'string', description: 'Text to search for.' }, path: { type: 'string', description: 'Workspace-relative folder to search; use . for the root.' } }, ['query', 'path']) } }
+    );
+    if (config.allowScripts && config.cwd) {
+      tools.push(
+        { type: 'function', function: { name: 'list_project_scripts', description: 'List conventional test/build scripts from package.json in one of the granted folders. This does not run code.', parameters: schema({}, []) } },
+        { type: 'function', function: { name: 'run_project_script', description: 'Request one-time user approval to run a conventional package.json script in one of the granted folders. The script does not run until the user clicks Approve once in Agent Watch.', parameters: schema({ script: { type: 'string', pattern: '^(test|check|lint|typecheck|build)(:[A-Za-z0-9:_-]+)?$', description: 'Exact allowed script name from package.json.' } }, ['script']) } }
+      );
+    }
+    if (config.allowBrowser) {
+      const browserTool = (name, description, properties = {}, required = []) => ({
+        type: 'function',
+        function: { name, description, parameters: { type: 'object', properties, ...(required.length ? { required } : {}) } },
+      });
+      tools.push(
+        browserTool('browser_search', 'Search public web pages in the isolated Agent Watch browser.', { query: { type: 'string' } }, ['query']),
+        browserTool('browser_open', 'Open a public HTTPS page in the isolated Agent Watch browser.', { url: { type: 'string' } }, ['url']),
+        browserTool('browser_read', 'Read the current public page title, URL and visible text.'),
+        browserTool('browser_click', 'Click a page element using a CSS selector in the isolated browser.', { selector: { type: 'string' } }, ['selector']),
+        browserTool('browser_type', 'Type into a browser field. Set sensitive=true for any email, login, credential, verification code or personal information; Agent Watch will require approval before entering it.', {
+          selector: { type: 'string' },
+          text: { type: 'string' },
+          sensitive: { type: 'boolean', description: 'Set true when text contains an email, credential, verification code or personal data.' },
+        }, ['selector', 'text']),
+        browserTool('browser_press', 'Press Enter, Tab, Escape, Space or an arrow key in the isolated browser.', { key: { type: 'string', enum: ['Enter', 'Tab', 'Escape', 'Space', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'] } }, ['key']),
+        browserTool('browser_back', 'Navigate back in the isolated browser.')
+      );
+    }
     if (config.allowWeb) {
       tools.push({ type: 'function', function: { name: 'fetch_webpage', description: 'Fetch a public HTTPS webpage when the user enabled web access. Private/local network addresses and redirects are blocked.', parameters: { type: 'object', properties: { url: { type: 'string', description: 'Public HTTPS URL to read.' } }, required: ['url'] } } });
     }
     return tools;
+  }
+
+  ollamaWorkspaceRoot(config, selected) {
+    const folders = config && config.folders && config.folders.length ? config.folders : config && config.cwd ? [{ name: path.basename(config.cwd), path: config.cwd }] : [];
+    if (!folders.length) throw new Error('No workspace access was granted for this conversation.');
+    if (!selected && folders.length === 1) return folders[0].path;
+    const folder = folders.find((item) => item.name === selected);
+    if (!folder) throw new Error('Choose one of the granted workspace folders.');
+    return folder.path;
   }
 
   workspacePath(root, input, { directory = false } = {}) {
@@ -384,9 +514,19 @@ class Bridge extends EventEmitter {
   }
 
   async ollamaTool(name, args, config) {
-    const root = config && config.cwd;
+    if (String(name).startsWith('browser_')) {
+      if (!config.allowBrowser || !this.browserRequest) throw new Error('Browser permission is disabled for this Room.');
+      const result = await this.browserRequest({ agent: 'ollama', action: name.slice('browser_'.length), args });
+      return typeof result === 'string' ? result : JSON.stringify(result);
+    }
     if (name === 'fetch_webpage') return this.fetchPublicPage(args.url, !!(config && config.allowWeb));
-    if (!root) throw new Error('No workspace access was granted for this conversation.');
+    const root = this.ollamaWorkspaceRoot(config, args.folder);
+    if (name === 'list_project_scripts' || name === 'run_project_script') {
+      if (!config.allowScripts) throw new Error('Project script execution is disabled. Ask the user to enable it in Room settings.');
+      const scripts = this.projectScripts(root);
+      if (name === 'list_project_scripts') return scripts.length ? `Allowed package scripts in ${path.basename(root)}: ${scripts.join(', ')}` : 'No conventional test/build scripts found (allowed names start with test, check, lint, typecheck, or build).';
+      throw new Error('Project scripts must be approved by the user in the Room before they can run.');
+    }
     if (name === 'list_files') {
       const dir = this.workspacePath(root, args.path || '.', { directory: true });
       return fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.name !== '.' && entry.name !== '..').slice(0, 200).map((entry) => `${entry.isDirectory() ? '[dir] ' : ''}${entry.name}`).join('\n') || '(empty folder)';
@@ -439,6 +579,80 @@ class Bridge extends EventEmitter {
       return found.join('\n') || 'No matches found.';
     }
     throw new Error(`Unknown tool: ${name}`);
+  }
+
+  projectScripts(root) {
+    const manifest = this.workspacePath(root, 'package.json');
+    let pkg;
+    try { pkg = JSON.parse(fs.readFileSync(manifest, 'utf8')); }
+    catch { throw new Error('Could not read a valid package.json in that folder.'); }
+    return Object.keys(pkg.scripts || {}).filter((script) => PROJECT_SCRIPT.test(script)).sort();
+  }
+
+  requestProjectScriptApproval({ sessionId, handle, root, script }) {
+    if (!handle || handle.cancelled) return Promise.resolve(false);
+    if (!this.ollamaConfigs.get(handle.conv)?.allowScripts) return Promise.resolve(false);
+    if (!PROJECT_SCRIPT.test(script) || !this.projectScripts(root).includes(script)) return Promise.reject(new Error('Choose an existing conventional script from list_project_scripts.'));
+    const approvalId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => this.resolveProjectScriptApproval(approvalId, false), 120_000);
+      this.pendingScriptApprovals.set(approvalId, { resolve, timer, handle, sessionId, script, root });
+      handle.pendingApprovals.add(approvalId);
+      this.emit('event', { sessionId, agent: 'ollama', kind: 'script-approval-required', approvalId, script, folder: root, ts: Date.now() });
+    });
+  }
+
+  resolveProjectScriptApproval(approvalId, approved) {
+    const pending = this.pendingScriptApprovals.get(approvalId);
+    if (!pending) return false;
+    this.pendingScriptApprovals.delete(approvalId);
+    clearTimeout(pending.timer);
+    pending.handle.pendingApprovals.delete(approvalId);
+    pending.resolve(!!approved && !pending.handle.cancelled);
+    return true;
+  }
+
+  async runApprovedProjectScript({ sessionId, handle, root, script }) {
+    const approved = await this.requestProjectScriptApproval({ sessionId, handle, root, script });
+    if (handle.cancelled) throw new Error('Ollama request stopped.');
+    if (!approved) return `User declined to run npm run ${script}. Do not ask again unless they explicitly request it.`;
+    this.emit('event', { sessionId, agent: 'ollama', kind: 'tool', text: `Running npm run ${script}` });
+    return this.runProjectScript(root, script);
+  }
+
+  runProjectScript(root, script) {
+    return new Promise((resolve, reject) => {
+      const command = process.platform === 'win32' ? 'cmd.exe' : 'npm';
+      const commandArgs = process.platform === 'win32' ? ['/d', '/s', '/c', `npm.cmd run ${script}`] : ['run', script];
+      let output = '';
+      let settled = false;
+      let child;
+      let timer;
+      const finish = (err, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        err ? reject(err) : resolve(result);
+      };
+      const collect = (chunk) => {
+        output += chunk.toString('utf8');
+        if (output.length > 64_000) output = output.slice(-64_000);
+      };
+      try {
+        child = spawn(command, commandArgs, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (err) {
+        return finish(new Error(`Could not start npm: ${err.message}`));
+      }
+      child.stdout.on('data', collect);
+      child.stderr.on('data', collect);
+      child.on('error', (err) => finish(new Error(`Could not start npm: ${err.message}`)));
+      child.on('close', (code, signal) => finish(null, `npm run ${script}\nExit code: ${code == null ? signal || 'unknown' : code}\n${output || '(no output)'}`));
+      timer = setTimeout(() => {
+        if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        else child.kill('SIGKILL');
+        finish(new Error(`npm run ${script} exceeded the 120 second limit.`));
+      }, 120_000);
+    });
   }
 
   async fetchPublicPage(value, allowed) {
@@ -496,11 +710,42 @@ class Bridge extends EventEmitter {
     return false;
   }
 
-  requestOllama(model, history, tools, handle) {
+  // Ollama has no VRAM cap option; limit GPU layers (num_gpu) so weights fit the budget and the rest spills to RAM.
+  async ollamaGpuLayers(model) {
+    this._gpuLayers = this._gpuLayers || new Map();
+    if (this._gpuLayers.has(model)) return this._gpuLayers.get(model);
+    const post = (p, payload) =>
+      new Promise((resolve) => {
+        const r = http.request({ ...OLLAMA, path: p, method: 'POST', timeout: 5000, headers: { 'content-type': 'application/json' } }, (res) => {
+          let b = '';
+          res.on('data', (d) => (b += d));
+          res.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
+        });
+        r.on('error', () => resolve(null));
+        r.end(JSON.stringify(payload));
+      });
+    let layers;
+    const info = await post('/api/show', { model });
+    const mi = info && info.model_info;
+    const key = mi && Object.keys(mi).find((k) => k.endsWith('.block_count'));
+    if (key) {
+      const total = Number(mi[key]) + 1;
+      const models = await this.ollamaModels().catch(() => []);
+      const size = (models.find((m) => m.name === model) || {}).size;
+      const budget = (OLLAMA_MAX_VRAM_GB - OLLAMA_VRAM_RESERVE_GB) * 1024 ** 3;
+      if (size && size > budget) layers = Math.max(0, Math.floor((total * budget) / size));
+    }
+    this._gpuLayers.set(model, layers);
+    return layers;
+  }
+
+  async requestOllama(model, history, tools, handle) {
+    const numGpu = await this.ollamaGpuLayers(model);
     return new Promise((resolve, reject) => {
       let settled = false;
       let buffer = '';
       let content = '';
+      let streamedContent = 0;
       const toolCalls = [];
       const allowedTools = new Set(tools.map((tool) => tool.function.name));
       const finish = (err, message) => {
@@ -508,7 +753,7 @@ class Bridge extends EventEmitter {
         settled = true;
         err ? reject(err) : resolve({ role: 'assistant', content, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
       };
-      const body = JSON.stringify({ model, messages: history.slice(-40), ...(tools.length ? { tools } : {}), stream: true });
+      const body = JSON.stringify({ model, messages: history.slice(-40), ...(tools.length ? { tools } : {}), ...(numGpu !== undefined ? { options: { num_gpu: numGpu } } : {}), stream: true });
       const req = http.request({ ...OLLAMA, path: '/api/chat', method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
         const line = (raw) => {
           if (!raw.trim() || settled) return;
@@ -516,7 +761,18 @@ class Bridge extends EventEmitter {
           try { item = JSON.parse(raw); } catch { return; }
           if (item.error) return finish(new Error(item.error));
           if (item.message) {
-            content += item.message.content || '';
+            const delta = item.message.content || '';
+            content += delta;
+            if (delta && handle.onText) {
+              const candidate = content.trimStart();
+              // Buffer possible plain-JSON/fenced tool calls until Ollama's
+              // done marker tells us whether they should be executed.
+              if (allowedTools.size && (candidate.startsWith('{') || candidate.startsWith('```'))) handle.deferredToolText = true;
+              if (!handle.deferredToolText) {
+                handle.onText(delta);
+                streamedContent = content.length;
+              }
+            }
             if (Array.isArray(item.message.tool_calls)) toolCalls.push(...item.message.tool_calls);
           }
           if (item.done) {
@@ -532,9 +788,11 @@ class Bridge extends EventEmitter {
                 if (typeof name === 'string' && allowedTools.has(name) && args && typeof args === 'object' && !Array.isArray(args)) {
                   toolCalls.push({ function: { name, arguments: args } });
                   content = '';
+                  streamedContent = 0;
                 }
               } catch {}
             }
+            if (handle.onText && content.length > streamedContent) handle.onText(content.slice(streamedContent));
             finish(null);
           }
         };
@@ -561,18 +819,24 @@ class Bridge extends EventEmitter {
     let history = this.ollamaHistory.get(conv);
     if (!history) {
       history = [];
-      if (config.cwd) history.push({ role: 'system', content: `You are Ollama, a local coding assistant. You may use the tools only for the user-approved workspace at ${config.cwd}. All file paths are relative to that folder. Never attempt to escape it, access other files, or execute shell commands; no shell tool exists. Ask before risky or destructive edits. ${config.allowWeb ? 'Web access is enabled only through fetch_webpage, which can read public HTTPS pages.' : 'Web access is disabled.'}` });
+      if (config.cwd) {
+        const folders = config.folders && config.folders.length ? config.folders.map((folder) => `${folder.name}: ${folder.path}`).join('\n') : config.cwd;
+        history.push({ role: 'system', content: `You are Ollama, a local coding assistant. You may use the tools only inside these user-approved workspace folders:\n${folders}\nAll file paths are relative to the selected folder. Never attempt to escape them, access other files, or execute shell commands; no shell tool exists. Ask before risky or destructive edits. ${config.allowWeb ? 'Web access is enabled only through fetch_webpage, which can read public HTTPS pages.' : 'Web access is disabled.'} ${config.allowBrowser ? 'You may also use the isolated Agent Watch browser for public HTTPS search, reading and ordinary interaction. Set sensitive=true when browser_type would enter an email, code, login or personal data so the user can approve. Every download needs user approval.' : 'Browser tools are disabled.'}` });
+      }
     }
     history.push({ role: 'user', content: String(text || '').trim() });
     this.ollamaHistory.set(conv, history);
     const tools = this.ollamaToolDefinitions(config);
-    const handle = { pid: null, req: null, cancelled: false };
+    const handle = { pid: null, req: null, cancelled: false, conv, agent: 'ollama', pendingApprovals: new Set(), onText: null, deltaBuffer: '', deltaTimer: null };
     this.running.set(key, handle);
     emit({ kind: 'sent', text, mode: config.cwd ? 'workspace' : 'local', ts: Date.now() });
     let finished = false;
     const finish = (code, err) => {
       if (finished) return;
       finished = true;
+      if (handle.deltaTimer) clearTimeout(handle.deltaTimer);
+      if (handle.deltaBuffer) emit({ kind: 'reply-delta', text: handle.deltaBuffer });
+      handle.deltaBuffer = '';
       this.running.delete(key);
       this.ollamaBusy.delete(conv);
       if (err) emit({ kind: 'error', text: err });
@@ -580,7 +844,22 @@ class Bridge extends EventEmitter {
     };
     (async () => {
       try {
-        const model = await this.ollamaModel();
+        const model = await this.ollamaModel(config.model || 'auto');
+        let lastDeltaAt = 0;
+        const flushDelta = () => {
+          handle.deltaTimer = null;
+          if (!handle.deltaBuffer || handle.cancelled) return;
+          const text = handle.deltaBuffer;
+          handle.deltaBuffer = '';
+          lastDeltaAt = Date.now();
+          emit({ kind: 'reply-delta', text });
+        };
+        handle.onText = (delta) => {
+          if (handle.cancelled) return;
+          handle.deltaBuffer += delta;
+          if (Date.now() - lastDeltaAt >= 50) flushDelta();
+          else if (!handle.deltaTimer) handle.deltaTimer = setTimeout(flushDelta, 50 - (Date.now() - lastDeltaAt));
+        };
         for (let round = 0; round <= 8; round++) {
           if (handle.cancelled) throw new Error('Ollama request stopped.');
           const message = await this.requestOllama(model, history, tools, handle);
@@ -594,15 +873,27 @@ class Bridge extends EventEmitter {
               if (typeof args === 'string') {
                 try { args = JSON.parse(args); } catch { args = {}; }
               }
-              emit({ kind: 'tool', text: String(fn.name || 'workspace tool') });
+              const toolName = String(fn.name || 'workspace tool');
+              const toolText = toolName === 'run_project_script' ? `Waiting for approval: npm run ${String(args.script || '')}` : toolName;
+              emit({ kind: 'tool', text: toolText });
               let output;
-              try { output = await this.ollamaTool(fn.name, args, config); }
+              try {
+                if (String(fn.name || '').startsWith('browser_')) {
+                  output = await this.ollamaTool(fn.name, args, config);
+                } else if (fn.name === 'run_project_script') {
+                  if (!config.allowScripts) throw new Error('Project script execution is disabled.');
+                  const root = this.ollamaWorkspaceRoot(config, args.folder);
+                  const script = String(args.script || '');
+                  output = await this.runApprovedProjectScript({ sessionId: key, handle, root, script });
+                } else output = await this.ollamaTool(fn.name, args, config);
+              }
               catch (err) { output = `Tool error: ${err.message}`; }
               history.push({ role: 'tool', content: String(output).slice(0, 16000), ...(fn.name ? { name: fn.name } : {}) });
             }
             continue;
           }
           history.push({ role: 'assistant', content: message.content || '' });
+          flushDelta();
           if (message.content && message.content.trim()) emit({ kind: 'reply', text: message.content.trim() });
           emit({ kind: 'done', ok: true });
           if (history.length > 41) this.ollamaHistory.set(conv, [history[0], ...history.slice(-40)]);
@@ -620,6 +911,7 @@ class Bridge extends EventEmitter {
     const child = this.running.get(sessionId);
     if (child && Object.hasOwn(child, 'cancelled')) {
       child.cancelled = true;
+      for (const approvalId of [...(child.pendingApprovals || [])]) this.resolveProjectScriptApproval(approvalId, false);
       if (child.req) child.req.destroy(new Error('Ollama request stopped.'));
       this.running.delete(sessionId);
       return true;

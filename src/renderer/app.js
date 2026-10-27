@@ -20,6 +20,7 @@ const state = {
   taskKind: 'work',
   launch: null,
   settings: null,
+  reviewTaskId: null,
 };
 
 const summaryOf = (id) => state.snap.sessions.find((s) => s.id === id);
@@ -124,7 +125,7 @@ function sessionCard(s, now) {
     k === 'working'
       ? `<div class="pulse live" data-beat="${esc(s.id)}"><svg viewBox="0 0 360 20" preserveAspectRatio="none"><path d="M0,10 L16,10 L19,8 L22,10 L27,10 L29,13 L32,1 L35,18 L38,10 L45,10 L49,6.5 L53,10 L60,10 L76,10 L79,8 L82,10 L87,10 L89,13 L92,1 L95,18 L98,10 L105,10 L109,6.5 L113,10 L120,10 L136,10 L139,8 L142,10 L147,10 L149,13 L152,1 L155,18 L158,10 L165,10 L169,6.5 L173,10 L180,10 L196,10 L199,8 L202,10 L207,10 L209,13 L212,1 L215,18 L218,10 L225,10 L229,6.5 L233,10 L240,10 L256,10 L259,8 L262,10 L267,10 L269,13 L272,1 L275,18 L278,10 L285,10 L289,6.5 L293,10 L300,10 L316,10 L319,8 L322,10 L327,10 L329,13 L332,1 L335,18 L338,10 L345,10 L349,6.5 L353,10 L360,10" /></svg></div>`
       : `<div class="pulse flat"><i></i></div>`;
-  const time = live ? `<span class="t" data-since="${s.turnStartedAt}"></span>` : `<span>${ago(s.lastActivity, now)}</span>`;
+  const time = live ? `<span class="t" data-since="${s.turnStartedAt}"></span>` : `<span>${k === 'finished' ? 'done' : esc(s.status.label.toLowerCase())} · ${ago(s.lastActivity, now)}</span>`;
   return `
     <button class="card ${k === 'attention' ? 'needs' : ''} ${s.id === state.selected ? 'sel' : ''}" data-open="${esc(s.id)}" title="${esc(s.title)}${s.project ? '\n' + esc(s.project) : ''}">
       <div class="card-top">${avatar(s.agent)}<span class="card-title">${esc(s.title)}</span></div>
@@ -134,17 +135,50 @@ function sessionCard(s, now) {
     </button>`;
 }
 
+function projectLabel(s) {
+  return s.project || (s.cwd ? basename(s.cwd) : 'No project');
+}
+
+function todayStart(now = Date.now()) {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function isCurrentSession(s, now = Date.now()) {
+  return LIVE.includes(s.status.key) || s.lastActivity >= todayStart(now);
+}
+
+function projectGroupedSessions(sessions, now) {
+  const groups = new Map();
+  for (const session of sessions) {
+    const label = projectLabel(session);
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(session);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .flatMap(([project, members]) => [
+      `<div class="project-group-title"><span>${esc(project)}</span><b>${members.length}</b></div>`,
+      ...members.sort((a, b) => b.lastActivity - a.lastActivity).map((session) => sessionCard(session, now)),
+    ]);
+}
+
 function taskCard(task, now) {
   const run = [...task.runs].reverse().find((r) => r.sessionId) || null;
   const reply = [...task.runs].reverse().find((r) => r.lastReply);
   const err = task.runs.find((r) => r.error);
+  const mission = typeof co !== 'undefined' && co.state.spaces ? co.state.spaces.find((space) => space.id === task.missionId) : null;
   const who = `<span class="avatars">${(task.agents.length ? task.agents : ['claude']).map(avatar).join('')}</span>`;
   const acts = [];
   if (task.status === 'queued') acts.push(`<span class="act go" data-task-run="${task.id}" title="Start now">▶ Run</span>`);
-  if (task.status === 'review') acts.push(`<span class="act go" data-task-move="${task.id}:done" title="Looks good">✓ Done</span>`, `<span class="act" data-task-run="${task.id}" title="Run it again">↻</span>`);
+  if (task.status === 'review') {
+    acts.push(`<span class="act go" data-task-review="${task.id}" title="Review task diffs and choose Keep or Undo">Review</span>`);
+    acts.push(`<span class="act" data-task-run="${task.id}" title="Run it again">↻</span>`);
+  }
   if (task.status === 'failed') acts.push(`<span class="act" data-task-run="${task.id}" title="Try again">↻ Retry</span>`);
   acts.push(`<span class="act" data-task-del="${task.id}" title="Delete task">✕</span>`);
-  const where = task.kind === 'chat' ? 'chat' : basename(task.cwd || '') || '';
+  const where = mission ? `◆ ${mission.name}` : task.kind === 'chat' ? 'chat' : basename(task.cwd || '') || '';
   return `
     <div class="card ${task.status === 'review' || task.status === 'failed' ? 'needs' : ''}" ${run ? `data-open="${esc(run.sessionId)}"` : ''} title="${esc(task.prompt)}">
       <div class="card-top">${who}<span class="card-title">${esc(task.title)}</span></div>
@@ -156,21 +190,25 @@ function taskCard(task, now) {
 function renderBoard() {
   const now = Date.now();
   const tasks = typeof co !== 'undefined' ? co.state.tasks || [] : [];
-  const sessions = state.snap.sessions.filter((s) => s.agent !== 'folders');
+  const sessions = state.snap.sessions.filter((s) => s.agent !== 'folders' && isCurrentSession(s, now));
   const byStart = (a, b) => a.turnStartedAt - b.turnStartedAt;
   const recent = (a, b) => b.lastActivity - a.lastActivity;
 
   const queue = tasks.filter((t) => t.status === 'queued').map((t) => taskCard(t, now));
-  const running = sessions.filter((s) => s.status.key === 'working').sort(byStart).map((s) => sessionCard(s, now));
+  const runningSessions = sessions.filter((s) => s.status.key === 'working').sort(byStart);
+  const running = projectGroupedSessions(runningSessions, now);
+  if (!runningSessions.length) running.length = 0;
+  const needsSessions = sessions.filter((s) => s.status.key === 'attention').sort(byStart);
   const needs = [
-    ...sessions.filter((s) => s.status.key === 'attention').sort(byStart).map((s) => sessionCard(s, now)),
+    ...projectGroupedSessions(needsSessions, now),
     ...tasks.filter((t) => t.status === 'review' || t.status === 'failed').map((t) => taskCard(t, now)),
   ];
+  const doneSessions = sessions.filter((s) => !LIVE.includes(s.status.key)).sort(recent);
   const done = [
-    ...sessions.filter((s) => s.status.key === 'finished').sort(recent).map((s) => sessionCard(s, now)),
+    ...projectGroupedSessions(doneSessions, now),
     ...tasks.filter((t) => t.status === 'done').slice(0, 6).map((t) => taskCard(t, now)),
   ];
-  const fill = (id, cards, empty) => {
+  const fill = (id, cards, empty, count = cards.length) => {
     // Patch card by card: unchanged cards stay the very same elements, so
     // nothing flickers and spinning rings keep spinning.
     const col = $('col-' + id);
@@ -185,12 +223,12 @@ function renderBoard() {
       cur ? col.replaceChild(el, cur) : col.appendChild(el);
     });
     while (col.children.length > want.length) col.lastElementChild.remove();
-    $('n-' + id).textContent = cards.length;
+    $('n-' + id).textContent = count;
   };
   fill('queue', queue, 'nothing queued');
-  fill('running', running, 'nothing running');
-  fill('needs', needs, 'all clear');
-  fill('done', done, 'nothing yet');
+  fill('running', running, 'nothing running', runningSessions.length);
+  fill('needs', needs, 'all clear', needsSessions.length + tasks.filter((t) => t.status === 'review' || t.status === 'failed').length);
+  fill('done', done, 'nothing today', doneSessions.length + tasks.filter((t) => t.status === 'done').slice(0, 6).length);
   tickTimes();
 }
 
@@ -241,6 +279,13 @@ $('taskPrompt').addEventListener('keydown', (e) => {
 
 // card actions (task buttons sit inside cards)
 document.addEventListener('click', async (e) => {
+  const reviewButton = e.target.closest('[data-task-review]');
+  if (reviewButton) {
+    e.stopPropagation();
+    state.reviewTaskId = reviewButton.dataset.taskReview;
+    openSheet('task-review');
+    return;
+  }
   const b = e.target.closest('[data-task-run],[data-task-move],[data-task-del]');
   if (!b) return;
   e.stopPropagation();
@@ -388,7 +433,100 @@ function openSheet(name) {
   for (const el of document.querySelectorAll('#scrim > .sheet')) el.hidden = el.id !== 'sheet-' + name;
   if (name === 'agents') renderAllSessions();
   if (name === 'usage') renderUsageSheet();
+  if (name === 'recap') renderRecap();
+  if (name === 'task-review') renderTaskReview();
 }
+
+async function renderTaskReview() {
+  const task = (co.state.tasks || []).find((item) => item.id === state.reviewTaskId);
+  $('taskReviewUndo').disabled = !task || !task.review || !task.review.available;
+  $('taskReviewKeep').disabled = !task || task.status !== 'review';
+  if (!task) {
+    $('taskReviewTitle').textContent = 'Task review';
+    $('taskReviewBody').innerHTML = '<p class="note">Task was removed.</p>';
+    $('taskReviewSafety').textContent = '';
+    return;
+  }
+  $('taskReviewTitle').textContent = task.title;
+  $('taskReviewSafety').textContent = task.review && task.review.reason
+    ? task.review.reason
+    : task.review && task.review.available
+      ? 'Undo is limited to files recorded for this task. It is disabled if a file or the Git branch changes after review.'
+      : 'Review the task changes. Keep marks the task complete; Undo is available only when it is safe.';
+  const review = task.review;
+  const files = review && Array.isArray(review.files) ? review.files : [];
+  if (!files.length) {
+    $('taskReviewBody').innerHTML = `<p class="note">${esc(review && review.reason || 'No file-specific Git changes were captured for this task.')}</p>`;
+    return;
+  }
+  $('taskReviewBody').innerHTML = '<p class="note">Loading task diffs…</p>';
+  const results = await Promise.all(files.map(async (file) => ({
+    file,
+    diff: await window.watch.workspace.diff(review.root || task.cwd, file.path).catch((err) => ({ kind: 'none', text: errText(err) })),
+  })));
+  if (state.reviewTaskId !== task.id) return;
+  $('taskReviewBody').innerHTML = results.map(({ file, diff }) => `<section class="review-file"><header><b>${esc(file.path)}</b><span>${file.tracked ? 'tracked file' : 'new file'}</span></header><pre>${esc(diff.text || 'No diff is available.')}</pre></section>`).join('');
+}
+
+$('taskReviewKeep').addEventListener('click', async () => {
+  if (!state.reviewTaskId) return;
+  await window.watch.cowork.move(state.reviewTaskId, 'done');
+  closeSheets();
+});
+$('taskReviewUndo').addEventListener('click', async () => {
+  if (!state.reviewTaskId) return;
+  const button = $('taskReviewUndo');
+  button.disabled = true;
+  try {
+    await window.watch.cowork.undo(state.reviewTaskId);
+    closeSheets();
+  } catch (err) {
+    $('taskReviewSafety').textContent = errText(err);
+    button.disabled = false;
+  }
+});
+
+async function renderRecap() {
+  $('recapBody').innerHTML = '<p class="note">Loading today’s recap…</p>';
+  try {
+    const recap = await window.watch.todayRecap();
+    $('recapTitle').textContent = `Today · ${recap.date}`;
+    const agents = Object.entries(recap.tokensByAgent).sort((a, b) => b[1] - a[1]);
+    const filesFor = (sessionIds) => recap.files.filter((file) => file.sessions.some((id) => sessionIds.includes(id)));
+    const fileRows = (files, key) => files.length
+      ? `<ul class="recap-files">${files.map((file) => `<li><span>${esc(basename(file.path))}</span><small>${esc(file.agents.map((agent) => agentOf(agent).label).join(', '))} · ${file.edits} edit${file.edits === 1 ? '' : 's'}</small><button class="link" data-recap-diff="${esc(file.path)}" data-recap-folder="${esc(file.cwd)}">diff</button></li>`).join('')}</ul>`
+      : '<p class="note">No file edits recorded today.</p>';
+    $('recapBody').innerHTML = `
+      <div class="recap-stats">
+        <div><b>${num(recap.tokens)}</b><span>tokens today</span></div>
+        <div><b>${recap.files.length}</b><span>files edited</span></div>
+        <div><b>${recap.tasks.length}</b><span>tasks touched</span></div>
+        <div><b>${recap.active.length}</b><span>active now</span></div>
+      </div>
+      <h2>By agent</h2>
+      ${agents.length ? `<div class="recap-agents">${agents.map(([agent, tokens]) => `<span>${avatar(agent)} ${esc(agentOf(agent).label)} <b>${num(tokens)}</b></span>`).join('')}</div>` : '<p class="note">No token usage recorded today.</p>'}
+      <h2>Tasks and Missions</h2>
+      ${recap.tasks.length ? recap.tasks.map((task) => {
+        const sessionIds = task.runs.map((run) => run.sessionId).filter(Boolean);
+        const files = filesFor(sessionIds);
+        return `<section class="recap-task"><header><b>${esc(task.mission || task.title)}</b><span>${esc(task.status)}</span></header>${task.mission ? `<p class="note">${esc(task.title)} · ${esc(task.agents.map((agent) => agentOf(agent).label).join(', '))}</p>` : ''}${task.reply ? `<p>${esc(task.reply)}</p>` : ''}${fileRows(files, task.id)}</section>`;
+      }).join('') : '<p class="note">No tasks recorded today.</p>'}
+      <h2>Other changed files</h2>
+      ${fileRows(recap.files.filter((file) => !recap.tasks.some((task) => task.runs.some((run) => file.sessions.includes(run.sessionId)))), 'other')}`;
+  } catch (err) {
+    $('recapBody').innerHTML = `<p class="err">${esc(errText(err))}</p>`;
+  }
+}
+
+$('recapBtn').addEventListener('click', () => openSheet('recap'));
+$('recapBody').addEventListener('click', async (e) => {
+  const button = e.target.closest('[data-recap-diff]');
+  if (!button) return;
+  const result = await window.watch.workspace.diff(button.dataset.recapFolder, button.dataset.recapDiff).catch((err) => ({ kind: 'none', text: errText(err) }));
+  $('diffTitle').textContent = basename(button.dataset.recapDiff);
+  $('diffBody').textContent = result.text || 'No diff is available for this file.';
+  $('diff').hidden = false;
+});
 
 function closeSheets() {
   $('scrim').hidden = true;
@@ -401,7 +539,17 @@ $('scrim').addEventListener('mousedown', (e) => {
 
 function renderAllSessions() {
   const now = Date.now();
-  $('laneList').innerHTML = [...state.snap.sessions].sort((a, b) => b.lastActivity - a.lastActivity).map((s) => sessionCard(s, now)).join('') || '<p class="note">No sessions yet.</p>';
+  const history = state.snap.sessions.filter((s) => s.agent !== 'folders' && !isCurrentSession(s, now));
+  const groups = new Map();
+  for (const session of history) {
+    const project = projectLabel(session);
+    if (!groups.has(project)) groups.set(project, []);
+    groups.get(project).push(session);
+  }
+  $('laneList').innerHTML = [...groups.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([project, sessions]) => `<h2 class="history-project">${esc(project)}</h2>${sessions.sort((a, b) => b.lastActivity - a.lastActivity).map((s) => sessionCard(s, now)).join('')}`)
+    .join('') || '<p class="note">No older sessions. Today’s and active sessions stay on the board.</p>';
 }
 
 function renderUsageSheet() {
@@ -547,10 +695,11 @@ function renderTalk() {
   if (!d) return;
   const t = talkFor(d.id);
   const replies = t.bgSince ? d.events.filter((e) => e.kind === 'assistant' && e.ts >= t.bgSince - 1000).map((e) => ({ kind: 'agent', text: e.text })) : [];
-  $('talkLog').innerHTML = [...t.entries, ...replies]
+  const entries = [...t.entries, ...replies, ...(t.streamText ? [{ kind: 'agent', text: t.streamText, streaming: true }] : [])];
+  $('talkLog').innerHTML = entries
     .map((e) => {
       if (e.kind === 'you') return `<div class="msg you">${esc(e.text)}</div>`;
-      if (e.kind === 'agent') return `<div class="msg">${esc(e.text)}</div>`;
+      if (e.kind === 'agent') return `<div class="msg${e.streaming ? ' talk-stream' : ''}">${esc(e.text)}</div>`;
       if (e.kind === 'tools') return `<div class="msg sys">${e.n} step${e.n > 1 ? 's' : ''}…</div>`;
       if (e.kind === 'note') return `<div class="msg sys">${esc(e.text)}</div>`;
       return `<div class="msg err">${esc(e.text)}</div>`;
@@ -562,7 +711,7 @@ function renderTalk() {
   const sum = summaryOf(d.id);
   const busyElsewhere = sum && LIVE.includes(sum.status.key) && !t.busy;
   $('talkSend').disabled = !t.can || (busyElsewhere && !t.busy);
-  $('talkNote').textContent = !t.can ? '' : busyElsewhere ? 'Busy — send when it finishes.' : sum && sum.live && !t.busy ? 'Open elsewhere — runs as a copy.' : '';
+  $('talkNote').textContent = !t.can ? '' : busyElsewhere ? 'Busy — send when it finishes.' : sum && sum.live && !t.busy ? 'Message will be added to this existing conversation.' : '';
 }
 
 async function sendTalk() {
@@ -606,11 +755,29 @@ function onAgentEvent(ev) {
   }
   const sid = state.alias.get(ev.sessionId) || ev.sessionId;
   const t = talkFor(sid);
+  if (ev.kind === 'reply-delta') {
+    t.streamText = (t.streamText || '') + ev.text;
+    if (state.detail && state.detail.id === sid) {
+      const log = $('talkLog');
+      let bubble = log.querySelector('.talk-stream');
+      if (!bubble) {
+        bubble = document.createElement('div');
+        bubble.className = 'msg talk-stream';
+        log.append(bubble);
+      }
+      bubble.textContent = t.streamText;
+      log.scrollTop = log.scrollHeight;
+    }
+    return;
+  }
   if (ev.kind === 'sent') {
     t.busy = true;
     if (ev.background) t.bgSince = ev.ts;
     t.entries.push({ kind: 'you', text: ev.text });
-  } else if (ev.kind === 'reply') t.entries.push({ kind: 'agent', text: ev.text });
+  } else if (ev.kind === 'reply') {
+    t.streamText = '';
+    t.entries.push({ kind: 'agent', text: ev.text });
+  }
   else if (ev.kind === 'tool') {
     const last = t.entries[t.entries.length - 1];
     if (last && last.kind === 'tools') last.n++;
@@ -737,7 +904,21 @@ function renderSettings() {
   $('notifyAttention').checked = s.notify.attention;
   $('notifyFinished').checked = s.notify.finished;
   $('closeToTray').checked = s.closeToTray;
+  $('startWithWindows').checked = s.startWithWindows;
   $('lookback').value = String(s.lookbackHours);
+  $('themeMode').value = (() => {
+    try { return localStorage.getItem('aw.theme') || 'light'; }
+    catch { return 'light'; }
+  })();
+}
+
+function applyTheme(mode, persist = true) {
+  mode = ['light', 'dark', 'system'].includes(mode) ? mode : 'light';
+  if (persist) {
+    try { localStorage.setItem('aw.theme', mode); } catch {}
+  }
+  const root = document.documentElement;
+  root.dataset.theme = mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches ? 'system-dark' : mode;
 }
 
 async function saveSettings(patch) {
@@ -754,10 +935,12 @@ $('settings').addEventListener('click', (e) => {
 });
 $('settings').addEventListener('change', (e) => {
   const t = e.target;
+  if (t.id === 'themeMode') return applyTheme(t.value);
   if (t.dataset.agentToggle) return saveSettings({ agents: { [t.dataset.agentToggle]: t.checked } });
   if (t.id === 'notifyAttention') return saveSettings({ notify: { attention: t.checked } });
   if (t.id === 'notifyFinished') return saveSettings({ notify: { finished: t.checked } });
   if (t.id === 'closeToTray') return saveSettings({ closeToTray: t.checked });
+  if (t.id === 'startWithWindows') return saveSettings({ startWithWindows: t.checked });
   if (t.id === 'lookback') return saveSettings({ lookbackHours: Number(t.value) });
 });
 $('addFolder').addEventListener('click', async () => {
@@ -825,7 +1008,7 @@ $('collisionBar').addEventListener('click', (e) => {
 
 function onSnapshot(snap) {
   state.snap = snap;
-  Colony.sync(snap.sessions);
+  Colony.sync(snap.sessions.filter((s) => s.agent === 'folders' || isCurrentSession(s, snap.now)));
   Colony.setCollisions(snap.collisions);
   renderCollisions(snap.collisions || []);
   renderKpis();
@@ -865,7 +1048,7 @@ for (const [name, def] of [['board', '1'], ['side', '0'], ['timeline', '0']]) {
 }
 if (POPOUT) {
   document.body.classList.add('popout');
-  document.title = `${POPOUT === 'room' ? 'Room' : POPOUT === 'space' ? 'Workspace' : 'Chat'} — Agent Watch`;
+  document.title = `${POPOUT === 'room' ? co.state.room.title || 'Room' : 'Chat'} — Agent Watch`;
   // After every script has loaded (room.js wires the tabs).
   window.addEventListener('load', () => {
     if (POPOUT === 'chat' && POPOUT_ID) openDrawer(POPOUT_ID);
@@ -875,14 +1058,14 @@ if (POPOUT) {
 
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-pop]');
-  if (b) window.watch.popout({ view: b.dataset.pop, title: b.dataset.pop === 'room' ? 'Room' : 'Workspace' });
+  if (b) window.watch.popout({ view: b.dataset.pop, title: co.state.room.title || 'Room' });
 });
 
 $('popoutBtn').addEventListener('click', () => {
   const active = document.querySelector('#sideTabs [data-tab].on');
   const view = active ? active.dataset.tab : 'room';
   const s = view === 'chat' ? summaryOf(state.selected) : null;
-  window.watch.popout({ view, id: view === 'chat' ? state.selected : '', title: s ? s.title : view === 'room' ? 'Room' : 'Workspace' });
+  window.watch.popout({ view, id: view === 'chat' ? state.selected : '', title: s ? s.title : co.state.room.title || 'Room' });
 });
 Colony.onPick((id) => openDrawer(id));
 

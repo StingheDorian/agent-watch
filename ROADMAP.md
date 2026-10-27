@@ -9,15 +9,17 @@ at the right moment, without noise.
 - [x] **Reliable "Needs you"** — one notification per request (sure signals at once, guesses after 30 s), click opens the session; tasks silent over an hour read "Stopped" instead of "Stalled".
 
 ## 2. Calm by default
-- [ ] Show today's and active sessions; older ones live under "History".
-- [ ] Group sessions by project on the stage and board.
+- [x] Show today's and active sessions; older ones live under "History".
+- [x] Group sessions by project on the stage and board.
 
 ## 3. One concept: Missions
+- [x] Start the merge: a named mission owns a goal, folder and selected AIs; mission tasks stay linked to it, and the team can discuss that goal in Room.
 - [ ] Merge Board tasks, Workspaces and Room into a Mission: goal + folder + chosen AIs, each working, discussing or reviewing.
 
 ## 4. Show what got done
 - [ ] End-of-day recap: agents, files changed, tokens, one line per task with its diff.
-- [ ] Review after a task: see the changes, Keep or Undo (git).
+- [x] Review after a task: see task-scoped changes, Keep or guarded Undo (Git; only from a clean baseline, only unchanged task files, protecting other edits).
 
 ## 5. A real app
-- [ ] Installer, start with Windows, first-run setup that finds your AIs.
+- [x] Per-user Windows installer, shortcuts, start with Windows, and local integration discovery.
+- [ ] First-run setup that walks through detected AIs and watched folders.

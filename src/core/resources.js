@@ -4,6 +4,7 @@
 
 const os = require('os');
 const path = require('path');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 
@@ -32,7 +33,8 @@ class Resources extends EventEmitter {
 
   start() {
     this.startGpu();
-    const script = path.join(__dirname, 'ps', 'procs.ps1');
+    const bundledScript = path.join(process.resourcesPath, 'ps', 'procs.ps1');
+    const script = fs.existsSync(bundledScript) ? bundledScript : path.join(__dirname, 'ps', 'procs.ps1');
     this.child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-IntervalMs', String(INTERVAL_MS)], {
       windowsHide: true,
     });
@@ -54,7 +56,8 @@ class Resources extends EventEmitter {
 
   // Graphics memory comes from its own slower sampler (ps/gpu.ps1).
   startGpu() {
-    const script = path.join(__dirname, 'ps', 'gpu.ps1');
+    const bundledScript = path.join(process.resourcesPath, 'ps', 'gpu.ps1');
+    const script = fs.existsSync(bundledScript) ? bundledScript : path.join(__dirname, 'ps', 'gpu.ps1');
     this.gpu = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true });
     let buf = '';
     this.gpu.stdout.on('data', (d) => {

@@ -8,6 +8,7 @@ const { Live } = require('./core/live');
 const { Launcher } = require('./core/launcher');
 const { Resources } = require('./core/resources');
 const { Cowork } = require('./core/cowork');
+const { BrowserControl } = require('./core/browser-control');
 const limits = require('./core/limits');
 
 const AGENT_LABELS = { claude: 'Claude', codex: 'GPT (Codex)', copilot: 'Copilot', folders: 'Folder watch' };
@@ -19,6 +20,7 @@ const DEFAULT_SETTINGS = {
   agents: { claude: true, codex: true, copilot: true, folders: true },
   notify: { finished: true, attention: true, collision: true, limits: true },
   closeToTray: true,
+  startWithWindows: false,
 };
 
 let win = null;
@@ -29,6 +31,7 @@ const live = new Live(bridge.exe);
 let launcher = null;
 let cowork = null;
 const resources = new Resources();
+const browserControl = new BrowserControl();
 // Hub run key (a pending id or a session id) -> the session it became.
 const forks = new Map();
 let settings = null;
@@ -39,7 +42,15 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', showWindow);
-  app.whenReady().then(start);
+  app.whenReady().then(async () => {
+    try {
+      await browserControl.start();
+      start();
+    } catch (error) {
+      console.error('Could not start isolated browser control:', error);
+      start();
+    }
+  });
 }
 
 function settingsFile() {
@@ -68,7 +79,14 @@ function saveSettings() {
 function start() {
   app.setAppUserModelId('AgentWatch'); // required for Windows toast notifications
   settings = loadSettings();
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin: settings.startWithWindows, path: app.getPath('exe') });
+  }
   bridge.setDataDir(app.getPath('userData'));
+  bridge.setBrowserIntegration({
+    configForAgent: (agent) => browserControl.config(agent),
+    request: ({ agent, action, args }) => browserControl.execute(agent, action, args),
+  });
 
   createWindow();
   createTray();
@@ -86,8 +104,21 @@ function start() {
   live.start();
   launcher = new Launcher({ claudeExe: bridge.exe, dataDir: app.getPath('userData') });
   monitor.teamOf = () => (cowork ? cowork.teamMap() : new Map());
-  cowork = new Cowork({ bridge, dataDir: app.getPath('userData'), continueSession: (id, text) => sendToSession(id, text, undefined, { hubOwned: true }) });
-  cowork.on('change', () => send('cowork', cowork.state()));
+  cowork = new Cowork({
+    bridge,
+    browserControl,
+    dataDir: app.getPath('userData'),
+    continueSession: (id, text) => sendToSession(id, text, undefined, { hubOwned: true }),
+    getSessionFiles: (id) => (monitor.detail(id)?.files || []).filter((file) => file.edits).map((file) => file.path),
+  });
+  browserControl.setApprovalHandler((request) => cowork.requestBrowserApproval(request));
+  browserControl.setEnabled(() => !!(cowork && cowork.room.allowBrowser));
+  cowork.on('change', () => {
+    send('cowork', cowork.state());
+    const roomWindow = popouts.get('room:');
+    if (roomWindow && !roomWindow.isDestroyed()) roomWindow.setTitle(cowork.room.title || 'Room');
+  });
+  cowork.on('room-delta', (delta) => send('room:delta', delta));
   resources.on('sample', () => send('telemetry', telemetry()));
   resources.start();
 
@@ -319,6 +350,7 @@ function notifyCollision(c) {
 function registerIpc() {
   ipcMain.handle('state', () => monitor.snapshot());
   ipcMain.handle('detail', (_e, id) => monitor.detail(id));
+  ipcMain.handle('recap:today', () => todayRecap());
   ipcMain.handle('settings:get', () => settings);
   ipcMain.handle('limits:claude', (_e, on) => (on ? limits.connectClaude() : limits.disconnectClaude()));
   ipcMain.handle('settings:set', (_e, next) => {
@@ -328,6 +360,9 @@ function registerIpc() {
       agents: { ...settings.agents, ...(next.agents || {}) },
       notify: { ...settings.notify, ...(next.notify || {}) },
     };
+    if (Object.prototype.hasOwnProperty.call(next, 'startWithWindows') && process.platform === 'win32') {
+      app.setLoginItemSettings({ openAtLogin: settings.startWithWindows, path: app.getPath('exe') });
+    }
     saveSettings();
     monitor.applySettings(settings);
     monitor.discover();
@@ -338,7 +373,7 @@ function registerIpc() {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
     return r.canceled ? null : r.filePaths[0];
   });
-  ipcMain.handle('open:vscode', (_e, target, line) => openInVSCode(target, line));
+  ipcMain.handle('open:vscode', (_e, target, line) => launcher.openInVSCode(target, line));
   ipcMain.handle('open:reveal', (_e, target) => target && shell.showItemInFolder(target));
   ipcMain.handle('agent:can', (_e, agent) => bridge.canTalk(agent));
   ipcMain.handle('agent:send', (_e, msg) => sendToSession(msg.sessionId, msg.text, msg.mode));
@@ -352,6 +387,7 @@ function registerIpc() {
     claude: !!bridge.exe,
     codex: !!bridge.codexExe,
     ollama: true,
+    vscode: launcher.hasVSCode(),
     autoTasks: launcher.autoTasksEnabled(),
     folders: [...new Set(monitor.snapshot().sessions.map((s) => s.cwd).filter((c) => c && fs.existsSync(c)))].slice(0, 12),
   }));
@@ -427,8 +463,78 @@ function registerIpc() {
     else if (action === 'maximize') w.isMaximized() ? w.unmaximize() : w.maximize();
     else if (action === 'close') w.close();
   });
-  ipcMain.handle('popout', (_e, opts) => popout(opts || {}));
+  ipcMain.handle('popout', (_e, opts) => {
+    opts = opts || {};
+    if (opts.view === 'room') opts.title = cowork.room.title || 'Room';
+    return popout(opts);
+  });
   ipcMain.handle('open:file', (_e, target) => target && shell.openPath(target));
+}
+
+function todayRecap(now = Date.now()) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const from = start.getTime();
+  const sessions = monitor.allSessions().filter((session) => session.agent !== 'folders');
+  const touched = new Map();
+  const byAgent = {};
+  const active = [];
+  for (const session of sessions) {
+    const tokenCount = session.tokenLog.reduce((sum, [ts, n]) => sum + (ts >= from && ts <= now ? n : 0), 0);
+    const files = new Map();
+    for (const event of session.events) {
+      if (event.kind !== 'tool' || !event.edit || event.ts < from || event.ts > now) continue;
+      for (const file of event.files || []) {
+        if (!insideFolder(session.cwd || path.dirname(file), file)) continue;
+        const key = norm(file);
+        const entry = files.get(key) || { path: file, edits: 0, last: 0, agents: [], sessions: [], cwd: session.cwd || path.dirname(file) };
+        entry.edits++;
+        entry.last = Math.max(entry.last, event.ts);
+        if (!entry.agents.includes(session.agent)) entry.agents.push(session.agent);
+        if (!entry.sessions.includes(session.id)) entry.sessions.push(session.id);
+        files.set(key, entry);
+      }
+    }
+    const edits = [...files.values()];
+    const hadWork = tokenCount > 0 || edits.length > 0 || session.lastActivity >= from;
+    if (!hadWork) continue;
+    byAgent[session.agent] = (byAgent[session.agent] || 0) + tokenCount;
+    for (const file of edits) {
+      const key = norm(file.path);
+      const entry = touched.get(key) || { ...file, agents: [], sessions: [], cwd: session.cwd || path.dirname(file.path) };
+      entry.edits += file.edits;
+      entry.last = Math.max(entry.last, file.last);
+      if (!entry.agents.includes(session.agent)) entry.agents.push(session.agent);
+      if (!entry.sessions.includes(session.id)) entry.sessions.push(session.id);
+      touched.set(key, entry);
+    }
+    if (['working', 'attention'].includes(session.status().key)) active.push({ id: session.id, title: session.summary(now).title, agent: session.agent, status: session.status(now).key });
+  }
+  const tasks = cowork.state().tasks
+    .filter((task) => task.createdAt >= from || task.updatedAt >= from || task.runs.some((run) => run.startedAt >= from || run.endedAt >= from))
+    .map((task) => ({
+      id: task.id,
+      missionId: task.missionId || null,
+      mission: cowork.spaces.find((space) => space.id === task.missionId)?.name || '',
+      title: task.title,
+      status: task.status,
+      cwd: task.cwd,
+      agents: task.agents,
+      reply: [...task.runs].reverse().find((run) => run.lastReply)?.lastReply || '',
+      runs: task.runs.map((run) => ({ agent: run.agent, sessionId: run.sessionId, state: run.state, error: run.error || '' })),
+    }));
+  const tokensByAgent = { ...byAgent };
+  const totalTokens = Object.values(tokensByAgent).reduce((sum, count) => sum + count, 0);
+  return {
+    date: start.toLocaleDateString(),
+    from,
+    to: now,
+    tokens: totalTokens,
+    tokensByAgent,
+    files: [...touched.values()].sort((a, b) => b.last - a.last).slice(0, 100),
+    tasks,
+    active,
+  };
 }
 
 function openInVSCode(target, line) {
@@ -565,9 +671,16 @@ function registerCoworkIpc() {
   ipcMain.handle('cowork:add', (_e, t) => cowork.addTask(t));
   ipcMain.handle('cowork:run', (_e, id, agents) => cowork.runTask(id, agents));
   ipcMain.handle('cowork:move', (_e, id, status) => cowork.moveTask(id, status));
+  ipcMain.handle('cowork:undo', (_e, id) => cowork.undoTask(id));
   ipcMain.handle('cowork:delete', (_e, id) => cowork.deleteTask(id));
-  ipcMain.handle('room:say', (_e, text, agents, turns) => cowork.roomSay(text, agents, Number(turns) || 0));
-  ipcMain.handle('room:discuss', (_e, agents, turns) => cowork.roomDiscuss(agents, Number(turns) || 0));
+  ipcMain.handle('room:update', (_e, patch) => cowork.updateRoom(patch));
+  ipcMain.handle('room:models', () => bridge.ollamaModels());
+  ipcMain.handle('room:save', () => cowork.saveRoom());
+  ipcMain.handle('room:browser-open', () => cowork.openRoomBrowser());
+  ipcMain.handle('room:browser-approval', (_e, id, approved) => cowork.resolveBrowserApproval(id, approved === true));
+  ipcMain.handle('room:script-approval', (_e, id, approved) => cowork.resolveScriptApproval(id, approved === true));
+  ipcMain.handle('room:say', (_e, text, agents, turns, missionId) => cowork.roomSay(text, agents, Number(turns) || 0, missionId));
+  ipcMain.handle('room:discuss', (_e, agents, turns, missionId) => cowork.roomDiscuss(agents, Number(turns) || 0, missionId));
   ipcMain.handle('room:stopauto', () => cowork.roomStopAuto());
   ipcMain.handle('room:clear', () => cowork.roomClear());
   ipcMain.handle('workspace:info', (_e, folder) => workspaceInfo(folder));
@@ -638,7 +751,9 @@ async function workspaceDiff(folder, file) {
   if (diff) return { kind: 'diff', text: diff.slice(0, 200_000) };
   // Untracked or not a git project: show the file as all-new content.
   try {
-    return { kind: 'file', text: fs.readFileSync(file, 'utf8').slice(0, 200_000) };
+    const absolute = path.isAbsolute(file) ? file : path.resolve(folder, file);
+    if (!insideFolder(folder, absolute)) throw new Error('That file is outside the folder.');
+    return { kind: 'file', text: fs.readFileSync(absolute, 'utf8').slice(0, 200_000) };
   } catch {
     return { kind: 'none', text: '' };
   }
@@ -646,6 +761,10 @@ async function workspaceDiff(folder, file) {
 
 app.on('before-quit', () => {
   quitting = true;
+  browserControl.close();
+  if (cowork) {
+    try { cowork.flushSave(); } catch {}
+  }
   if (monitor) monitor.stop();
   bridge.stopAll();
   live.stop();

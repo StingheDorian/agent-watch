@@ -443,7 +443,7 @@ function renderTalk() {
   const sum = summaryOf(d.id);
   const busyElsewhere = sum && ['working', 'attention'].includes(sum.status.key) && !t.busy;
   $('talkSend').disabled = !t.can || (busyElsewhere && !t.busy);
-  $('talkNote').textContent = !t.can ? '' : t.busy ? 'receiving…' : busyElsewhere ? 'busy right now — send once it finishes' : sum && sum.live ? 'open in another window — your message runs as a separate copy' : '';
+  $('talkNote').textContent = !t.can ? '' : t.busy ? 'receiving…' : busyElsewhere ? 'busy right now — send once it finishes' : sum && sum.live ? 'message will be added to this existing conversation' : '';
 }
 
 async function sendTalk() {

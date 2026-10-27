@@ -5,7 +5,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const PS_DIR = path.join(__dirname, 'ps');
 const SAFE_MODES = new Set(['auto', 'acceptEdits', 'manual', 'plan']);
@@ -28,7 +28,9 @@ function run(cmd, args, opts = {}) {
 }
 
 function powershell(script, args = [], wait = true) {
-  const argv = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(PS_DIR, script), ...args];
+  const bundledScript = path.join(process.resourcesPath, 'ps', script);
+  const scriptPath = fs.existsSync(bundledScript) ? bundledScript : path.join(PS_DIR, script);
+  const argv = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args];
   if (wait) return run('powershell.exe', argv);
   spawn('powershell.exe', argv, { windowsHide: true, detached: true, stdio: 'ignore' }).unref();
   return null;
@@ -43,8 +45,17 @@ function findCode() {
   const candidates = [
     path.join(local, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft VS Code', 'bin', 'code.cmd'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft VS Code', 'bin', 'code.cmd'),
   ];
-  return candidates.find((p) => fs.existsSync(p)) || 'code';
+  const found = candidates.find((p) => fs.existsSync(p));
+  if (found) return found;
+  try {
+    const result = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['code'], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+    const fromPath = result.status === 0 ? result.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : null;
+    return fromPath && fs.existsSync(fromPath) ? fromPath : null;
+  } catch {
+    return null;
+  }
 }
 
 class Launcher {
@@ -53,6 +64,32 @@ class Launcher {
     this.dataDir = dataDir;
     this.code = findCode();
     this.apps = null;
+  }
+
+  hasVSCode() {
+    return !!this.code;
+  }
+
+  async openInVSCode(target, line) {
+    if (!this.code) throw new Error('VS Code was not found. Install it or add the code command to PATH.');
+    if (typeof target !== 'string' || !fs.existsSync(target)) throw new Error('The selected folder or file no longer exists.');
+    if (line != null && (!Number.isInteger(Number(line)) || Number(line) < 1)) throw new Error('Line number must be positive.');
+    const destination = line && fs.statSync(target).isFile() ? `${target}:${Number(line)}` : target;
+    const args = ['--reuse-window', ...(line && fs.statSync(target).isFile() ? ['-g'] : []), destination];
+    return new Promise((resolve, reject) => {
+      let child;
+      try {
+        const quoted = args.map((arg) => `"${String(arg).replace(/"/g, '')}"`);
+        child = spawn(`"${this.code}"`, quoted, { shell: true, detached: true, stdio: 'ignore', windowsHide: true });
+      } catch (err) {
+        return reject(new Error(`Could not open VS Code: ${err.message}`));
+      }
+      child.once('error', (err) => reject(new Error(`Could not open VS Code: ${err.message}`)));
+      child.once('spawn', () => {
+        child.unref();
+        resolve(true);
+      });
+    });
   }
 
   // ---- desktop apps --------------------------------------------------------

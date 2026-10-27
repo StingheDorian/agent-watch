@@ -23,7 +23,7 @@ const Colony = (() => {
   let w = 0;
   let h = 0;
   let hover = null;
-  let collaboration = { participants: [], sessions: {}, active: false };
+  let collaboration = { title: 'Room', participants: [], sessions: {}, active: false };
   let collisions = []; // [{ name, sessions: [{ id }] }] from the monitor
 
   function resize() {
@@ -38,11 +38,13 @@ const Colony = (() => {
   const isActive = (n) => ACTIVE.has(n.s.status.key);
   const isWorking = (n) => n.s.status.key === 'working' || n.s.status.key === 'attention';
   const isCollaborating = (id) => collaboration.active && Object.values(collaboration.sessions).includes(id);
+  const sameProject = (a, b) => a.s.cwd && b.s.cwd && a.s.cwd.toLowerCase() === b.s.cwd.toLowerCase() && !/agent-watch[\\/]chats|[\\/]temp[\\/]/i.test(a.s.cwd);
 
   function setCollaboration(room = {}) {
     const participants = Array.isArray(room.participants) ? room.participants : [];
     const working = participants.filter((agent) => room.busy && room.busy[agent]);
     collaboration = {
+      title: room.title || 'Room',
       participants,
       sessions: room.sessions || {},
       working,
@@ -66,6 +68,7 @@ const Colony = (() => {
           mode: n.s.status.key,
           energy: n.s.status.key === 'working' ? 0.6 : 0.2,
           mass: n.s.turnSteps,
+          agent: n.s.agent,
           collaborating: isCollaborating(n.id),
           progress: n.s.status.key === 'finished' ? { done: true } : isWorking(n) ? { spin: true } : null,
         }));
@@ -161,6 +164,9 @@ const Colony = (() => {
     const list = [...nodes.values()];
     const cx = w * 0.46;
     const cy = h / 2 - 10;
+    const roomMembers = [...new Set(Object.values(collaboration.sessions || {}))].map((id) => nodes.get(id)).filter(Boolean);
+    const roomIds = new Set(roomMembers.map((node) => node.id));
+    const roomCenter = roomMembers.length ? roomMembers.reduce((sum, node) => ({ x: sum.x + node.x / roomMembers.length, y: sum.y + node.y / roomMembers.length }), { x: 0, y: 0 }) : null;
     for (const n of list) {
       n.S += ((SIZE[n.s.status.key] || 16) - n.S) * 0.05;
       const dx = n.x - cx;
@@ -172,6 +178,10 @@ const Colony = (() => {
       const pull = (want - d) * (isActive(n) ? 0.0012 : 0.004);
       n.vx += (dx / d) * pull;
       n.vy += (dy / d) * pull;
+      if (roomCenter && roomIds.has(n.id)) {
+        n.vx += (roomCenter.x - n.x) * 0.0012;
+        n.vy += (roomCenter.y - n.y) * 0.0012;
+      }
       if (!isActive(n)) {
         n.vx += (-dy / d) * 0.012;
         n.vy += (dx / d) * 0.012;
@@ -184,6 +194,13 @@ const Colony = (() => {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const d = Math.hypot(dx, dy) || 1;
+        if (sameProject(a, b) && d > 145) {
+          const pull = Math.min(0.12, (d - 145) * 0.00065);
+          a.vx += (dx / d) * pull;
+          a.vy += (dy / d) * pull;
+          b.vx -= (dx / d) * pull;
+          b.vy -= (dy / d) * pull;
+        }
         // Working creatures need room for their writing on the right.
         const pad = (isWorking(a) || isWorking(b) ? 150 : 0) + (isActive(a) && isActive(b) ? 60 : 34);
         const min = a.S * 0.95 + b.S * 0.95 + pad;
@@ -227,6 +244,102 @@ const Colony = (() => {
         ctx.stroke();
       }
     }
+  }
+
+  function projectLabels() {
+    const groups = new Map();
+    for (const n of nodes.values()) {
+      if (!n.s.cwd || /agent-watch[\\/]chats|[\\/]temp[\\/]/i.test(n.s.cwd)) continue;
+      const key = n.s.cwd.toLowerCase();
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(n);
+    }
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 10px "Segoe UI Variable Text", "Segoe UI", sans-serif';
+    for (const members of groups.values()) {
+      if (members.length < 2) continue;
+      const x = members.reduce((sum, n) => sum + n.x, 0) / members.length;
+      const y = Math.max(26, Math.min(...members.map((n) => n.y - n.S * 0.78)) - 22);
+      const label = (members[0].s.project || basename(members[0].s.cwd)).toUpperCase();
+      const text = label.length > 28 ? `${label.slice(0, 26)}…` : label;
+      const width = ctx.measureText(text).width + 18;
+      ctx.fillStyle = 'rgba(255,255,255,0.78)';
+      ctx.beginPath();
+      ctx.roundRect(x - width / 2, y - 10, width, 20, 10);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(10,10,10,0.12)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(10,10,10,0.64)';
+      ctx.fillText(text, x, y);
+    }
+    ctx.restore();
+  }
+
+  // A shared cell encloses every visible agent session attached to this Room.
+  // Use a smoothed radial hull so its membrane follows the moving organisms.
+  function roomMembrane(now) {
+    const memberIds = [...new Set(Object.values(collaboration.sessions || {}).filter((id) => nodes.has(id)))];
+    if (memberIds.length < 2) return;
+    const members = memberIds.map((id) => nodes.get(id));
+    const center = members.reduce((sum, node) => ({ x: sum.x + node.x / members.length, y: sum.y + node.y / members.length }), { x: 0, y: 0 });
+    const count = 72;
+    const points = [];
+    const breathe = Math.sin(now / 1200) * 2.5;
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * TAU;
+      const ux = Math.cos(angle);
+      const uy = Math.sin(angle);
+      let radius = 0;
+      for (const node of members) {
+        const projection = (node.x - center.x) * ux + (node.y - center.y) * uy;
+        radius = Math.max(radius, projection + node.S * 0.82 + 54);
+      }
+      const wobble = Math.sin(angle * 3 + now / 1700) * 3 + Math.sin(angle * 5 - now / 2100) * 1.5;
+      const r = radius + breathe + wobble;
+      points.push({ x: center.x + ux * r, y: center.y + uy * r });
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    let mid = midpoint(points[points.length - 1], points[0]);
+    ctx.moveTo(mid.x, mid.y);
+    for (let i = 0; i < points.length; i++) {
+      const next = points[(i + 1) % points.length];
+      const nextMid = midpoint(points[i], next);
+      ctx.quadraticCurveTo(points[i].x, points[i].y, nextMid.x, nextMid.y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(42,111,99,0.045)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(42,111,99,0.34)';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([8, 7]);
+    ctx.lineDashOffset = -now / 90;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const title = String(collaboration.title || 'Room').trim() || 'Room';
+    const label = title.length > 36 ? `${title.slice(0, 34)}…` : title;
+    const x = center.x;
+    const y = Math.max(22, Math.min(...points.map((point) => point.y)) - 2);
+    ctx.font = '600 11px "Segoe UI Variable Text", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const width = ctx.measureText(label).width + 26;
+    ctx.beginPath();
+    ctx.roundRect(x - width / 2, y - 12, width, 24, 12);
+    ctx.fillStyle = 'rgba(232,244,240,0.96)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(42,111,99,0.42)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#245e54';
+    ctx.fillText(label, x, y + 0.5);
+    ctx.restore();
   }
 
   function collaborationThreads(now) {
@@ -393,7 +506,9 @@ const Colony = (() => {
     if (view.clientWidth !== w || view.clientHeight !== h) resize();
     step();
     ctx.clearRect(0, 0, w, h);
+    roomMembrane(now);
     threads(now);
+    projectLabels();
     collaborationThreads(now);
     collisionMarks(now);
     const r = view.getBoundingClientRect();

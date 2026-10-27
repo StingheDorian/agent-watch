@@ -156,7 +156,9 @@ class Monitor extends EventEmitter {
     if (!session) return;
     const now = Date.now();
     if (ev.kind === 'sent') session.userPrompt(now, ev.text);
-    else if (ev.kind === 'reply') session.reply(now, ev.text);
+    else if (ev.kind === 'reply-delta') {
+      session.lastReply = (session.lastReply || '') + ev.text;
+    } else if (ev.kind === 'reply') session.reply(now, ev.text);
     else if (ev.kind === 'closed') {
       session.endTurn(now);
       this.hubRuns.delete(ev.sessionId);

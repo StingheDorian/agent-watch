@@ -17,25 +17,33 @@ It reads these files to show what's happening. The only thing it ever sends is a
 **Start a conversation:** **+ New → Conversation**. Pick **Claude**, **GPT**, or **Ollama**, then:
 - **just chat:** a plain conversation with no access to your files, commands or the web. Claude runs with no tools and no MCP servers. GPT runs in a read-only sandbox with every Codex tool family switched off. Both were checked: asked to read a file, they answer that they can't.
 - **work in a folder:** a real agent in the folder you pick. Claude uses auto permission mode; GPT can edit files inside that folder only.
-- **Ollama:** runs your installed local model through the Ollama service at `127.0.0.1:11434`. It is chat-only and cannot read or edit project files. Ollama is also available in the cowork Room and as a chat task-board participant.
+- **Ollama:** runs your installed local model through the Ollama service at `127.0.0.1:11434`. It has no file access unless you explicitly add work folders in the Room settings; then its bounded file tools work only inside those folders. Ollama is also available as a chat task-board participant.
+
+**Room:** keep one conversation, rename it, and update its shared direction as the discussion develops. Room agents appear together inside a labeled membrane in the Colony. The conversation autosaves locally and **Save** immediately flushes the Room and transcript to disk. Add up to eight work folders directly from the Room header to grant selected agents access only to those folders; changing the grant restarts their Room sessions with the updated scope. Claude and GPT work sessions can use their CLI terminal tools in granted folders. Ollama can request to run conventional npm test/check/lint/typecheck/build scripts when **Allow Ollama to run project scripts** is enabled, but every run pauses for an **Approve once** or **Deny** decision in the Room. Scripts execute project code, so approve only commands and folders you trust. **Allow agents to use the isolated browser** gives selected Room agents a separate, temporary browser for public HTTPS search, reading and interaction. Email, codes, credentials and detected personal information require your approval before typing, and every download requires approval and a save location. It has no saved sign-ins and blocks private/local addresses. Choose **∞** beside the discussion turn limit to let agents continue until you press **stop**. The former separate Missions panel has been folded into Room; older saved mission data is retained.
 
 Both use your existing plans through the official CLIs: `claude` for Claude, and the `codex` tool bundled with the ChatGPT/Codex app for GPT. The conversation appears in the colony like any other agent, and replies stream into its **Transmit** box.
 
 **Continue a conversation:** the **Transmit** box under any Claude or Codex session sends a follow-up (`claude -p --resume` / `codex exec resume`). Notes:
 - A session that is busy in another window is never written to. Wait until it finishes.
-- A Claude session that is open but idle elsewhere (e.g. in VS Code) gets your message as a **separate copy**, which appears in the colony as its own creature.
+- A Claude session that is open but idle elsewhere (e.g. in VS Code) receives your message in the **same conversation**. If it is still working, the hub refuses the send rather than creating a fork or writing concurrently.
 - Chats started as "just chat" stay locked down on every follow-up.
 - Normal chats inside the ChatGPT or Claude **app windows** can't be reached; they live on those companies' servers.
 
 The pin button in the title bar keeps the window on top of other windows, like an overlay.
 
-## Run
+## Install on Windows
 
-Double-click `Agent Watch.lnk`, or:
+Download and run `Agent-Watch-Setup-<version>.exe` from the project’s GitHub Releases. The per-user installer creates Start Menu and desktop shortcuts, launches the app after setup, and keeps settings and Room data in your Windows user profile. Uninstall from **Settings → Apps → Installed apps**; your data is kept unless you remove it yourself. In **Settings → General**, choose whether the app starts when you sign in and whether closing its window keeps it running in the notification area.
+
+To build the installer from a checkout, install Node.js 20 or later, then run:
 
 ```
+npm ci
 npm start
+npm run dist:win
 ```
+
+The installer is written to `release/`. `npm run pack:win` creates an unpacked Windows build for local testing. Builds are unsigned unless you configure a Windows code-signing certificate; Windows may show a SmartScreen warning for unsigned installers. The application requires Windows 10 or later. Agent integrations are discovered from software already installed on the PC; install Claude Code, the ChatGPT/Codex app, VS Code, or Ollama separately if you want to use those integrations. Agent Watch itself does not include or bundle those services.
 
 `npm run check` runs the log parsers headless and prints every session found, which is handy after an agent updates its log format.
 
