@@ -22,4 +22,4 @@ at the right moment, without noise.
 
 ## 5. A real app
 - [x] Per-user Windows installer, shortcuts, start with Windows, and local integration discovery.
-- [ ] First-run setup that walks through detected AIs and watched folders.
+- [x] First-run setup that walks through detected AIs and watched folders.

@@ -33,7 +33,7 @@ The pin button in the title bar keeps the window on top of other windows, like a
 
 ## Install on Windows
 
-Download and run `Agent-Watch-Setup-<version>.exe` from the project’s GitHub Releases. The per-user installer creates Start Menu and desktop shortcuts, launches the app after setup, and keeps settings and Room data in your Windows user profile. Uninstall from **Settings → Apps → Installed apps**; your data is kept unless you remove it yourself. In **Settings → General**, choose whether the app starts when you sign in and whether closing its window keeps it running in the notification area.
+Download and run `Agent-Watch-Setup-<version>.exe` from the project’s GitHub Releases. The per-user installer creates Start Menu and desktop shortcuts, launches the app after setup, and keeps settings and Room data in your Windows user profile. On first launch a short setup shows which AIs it found on this PC, suggests project folders to watch for other tools, and asks how much history to show; run it again from **Settings**. Uninstall from **Settings → Apps → Installed apps**; your data is kept unless you remove it yourself. In **Settings → General**, choose whether the app starts when you sign in and whether closing its window keeps it running in the notification area.
 
 To build the installer from a checkout, install Node.js 20 or later, then run:
 

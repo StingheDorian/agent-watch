@@ -783,3 +783,49 @@ test('"needs you" pings once per request; guesses wait 30 s', () => {
     ADAPTERS.forEach((a, i) => a.discover = original[i]);
   }
 });
+
+test('setup wizard counts recent logs per AI and suggests real project folders, busiest first', () => {
+  const { detectAgents, suggestFolders } = require('./core/setup');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-setup-test-'));
+  const cleanup = [root];
+  try {
+    const now = Date.now();
+    const log = (name, ageDays, body = '{}\n') => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, body);
+      const t = (now - ageDays * 86400_000) / 1000;
+      fs.utimesSync(file, t, t);
+      return file;
+    };
+    const fresh = log('a.jsonl', 1);
+    const old = log('b.jsonl', 90);
+    const empty = log('c.jsonl', 1, '');
+    const rows = detectAgents([
+      { agent: 'claude', label: 'Claude Code', discover: () => [{ file: fresh }, { file: old }, { file: empty }] },
+      { agent: 'codex', label: 'Codex', discover: () => [] },
+      { agent: 'copilot', label: 'Copilot', discover: () => { throw new Error('no VS Code'); } },
+    ], now);
+    assert.deepEqual(rows.map((r) => [r.agent, r.found, r.logs, r.recent]), [['claude', true, 2, 1], ['codex', false, 0, 0], ['copilot', false, 0, 0]]);
+
+    // Temp folders are never suggested, so the projects live beside the repo.
+    const projects = fs.mkdtempSync(path.join(__dirname, '..', 'setup-test-'));
+    cleanup.push(projects);
+    const proj = path.join(projects, 'proj');
+    const other = path.join(projects, 'other');
+    fs.mkdirSync(proj);
+    fs.mkdirSync(other);
+    const folders = suggestFolders([
+      { agent: 'claude', cwd: other, lastActivity: 5 },
+      { agent: 'codex', cwd: proj, lastActivity: 1 },
+      { agent: 'claude', cwd: proj.toUpperCase(), lastActivity: 2 },
+      { agent: 'claude', cwd: path.join(projects, 'gone'), lastActivity: 9 },
+      { agent: 'folders', cwd: other, lastActivity: 9 },
+      { agent: 'claude', cwd: 'C:\\Users\\x\\AppData\\Local\\Temp\\run', lastActivity: 9 },
+      { agent: 'claude', cwd: projects, lastActivity: 9 }, // the home folder below
+      { agent: 'claude', cwd: path.parse(projects).root, lastActivity: 9 },
+    ], 8, projects);
+    assert.deepEqual(folders.map((f) => [f.path, f.sessions]), [[proj, 2], [other, 1]]);
+  } finally {
+    for (const dir of cleanup) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

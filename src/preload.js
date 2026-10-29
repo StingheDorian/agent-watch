@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('watch', {
   todayRecap: () => ipcRenderer.invoke('recap:today'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (s) => ipcRenderer.invoke('settings:set', s),
+  detectSetup: () => ipcRenderer.invoke('setup:detect'),
   pickFolder: () => ipcRenderer.invoke('folder:pick'),
   openInVSCode: (p, line) => ipcRenderer.invoke('open:vscode', p, line),
   reveal: (p) => ipcRenderer.invoke('open:reveal', p),

@@ -2,7 +2,8 @@ const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, nativeImage, dial
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
-const { Monitor } = require('./core/monitor');
+const { Monitor, ADAPTERS } = require('./core/monitor');
+const setup = require('./core/setup');
 const { Bridge } = require('./core/bridge');
 const { Live } = require('./core/live');
 const { Launcher } = require('./core/launcher');
@@ -21,6 +22,7 @@ const DEFAULT_SETTINGS = {
   notify: { finished: true, attention: true, collision: true, limits: true },
   closeToTray: true,
   startWithWindows: false,
+  setupDone: false,
 };
 
 let win = null;
@@ -65,6 +67,9 @@ function loadSettings() {
       ...saved,
       agents: { ...DEFAULT_SETTINGS.agents, ...saved.agents },
       notify: { ...DEFAULT_SETTINGS.notify, ...saved.notify },
+      // Settings saved before the setup wizard existed were made by hand;
+      // only a brand-new install starts in the wizard.
+      setupDone: saved.setupDone !== false,
     };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);
@@ -368,6 +373,13 @@ function registerIpc() {
     monitor.discover();
     monitor.poll();
     return settings;
+  });
+  ipcMain.handle('setup:detect', () => {
+    const installed = { claude: !!bridge.exe, codex: !!bridge.codexExe, copilot: launcher.hasVSCode() };
+    return {
+      agents: setup.detectAgents(ADAPTERS).map((a) => ({ ...a, installed: installed[a.agent] ?? a.found })),
+      folders: setup.suggestFolders(monitor.snapshot().sessions),
+    };
   });
   ipcMain.handle('folder:pick', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });

@@ -947,6 +947,148 @@ $('addFolder').addEventListener('click', async () => {
   const f = await window.watch.pickFolder();
   if (f && !state.settings.folders.includes(f)) saveSettings({ folders: [...state.settings.folders, f] });
 });
+$('rerunSetup').addEventListener('click', () => {
+  $('settings').hidden = true;
+  openSetup();
+});
+
+// ── first-run setup ──────────────────────────────────────────────────────────
+// Three steps: which AIs to follow, which folders to watch for other tools,
+// and how much history and which notifications. Nothing is saved until the
+// last step, so Skip leaves the defaults.
+
+const SETUP_STEPS = [
+  {
+    title: 'Which AIs should Agent Watch follow?',
+    lead: 'These are the AIs that have left logs on this PC. Untick any you don’t want to see.',
+    render: (w) =>
+      w.detect.agents
+        .map((a) => {
+          const used = ago(a.last) === 'now' ? 'in use now' : `last used ${ago(a.last)} ago`;
+          const detail = a.recent
+            ? `${a.recent} session${a.recent === 1 ? '' : 's'} in the last 30 days · ${used}`
+            : a.found
+              ? `Nothing in the last 30 days · ${used}`
+              : a.installed
+                ? 'Installed, no sessions yet'
+                : 'Not found on this PC yet · appears once you use it';
+          return `<label class="setup-row ${a.found || a.installed ? '' : 'missing'}"><input type="checkbox" data-setup-agent="${a.agent}" ${w.agents[a.agent] ? 'checked' : ''}/> ${avatar(a.agent)}
+            <span class="grow">${esc(agentOf(a.agent).label)}<small>${esc(detail)}</small></span></label>`;
+        })
+        .join(''),
+  },
+  {
+    title: 'Watch folders for other tools?',
+    lead: 'The AIs above are followed automatically. To also catch edits by Cursor, Windsurf, Aider or anything else, pick project folders to watch. You can skip this.',
+    render: (w) => {
+      const rows = w.folderChoices
+        .map((f, i) => `<label class="setup-row"><input type="checkbox" data-setup-folder="${i}" ${w.folders.has(f.path) ? 'checked' : ''}/>
+          <span class="grow"><span class="path" title="${esc(f.path)}">${esc(f.path)}</span><small>${f.sessions ? `${f.sessions} recent session${f.sessions === 1 ? '' : 's'}` : 'added by you'}</small></span></label>`)
+        .join('');
+      return (rows || '<p class="note">No recent project folders found yet.</p>') + '<button class="link" id="setupAddFolder">+ Add folder</button>';
+    },
+  },
+  {
+    title: 'How much should it show?',
+    lead: 'Older sessions stay out of the way. You can change all of this later in Settings.',
+    render: (w) => `
+      <label class="check">Show sessions from the last
+        <select id="setupLookback">
+          ${[[12, '12 hours'], [24, 'day'], [72, '3 days'], [168, 'week']].map(([h, t]) => `<option value="${h}" ${w.lookbackHours === h ? 'selected' : ''}>${t}</option>`).join('')}
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="setupNotifyAttention" ${w.notify.attention ? 'checked' : ''}/> Notify me when an agent needs me</label>
+      <label class="check"><input type="checkbox" id="setupNotifyFinished" ${w.notify.finished ? 'checked' : ''}/> Notify me when an agent finishes</label>
+      <label class="check"><input type="checkbox" id="setupStartWithWindows" ${w.startWithWindows ? 'checked' : ''}/> Start Agent Watch when I sign in to Windows</label>`,
+  },
+];
+
+async function openSetup() {
+  const [settings, detect] = await Promise.all([window.watch.getSettings(), window.watch.detectSetup()]);
+  state.settings = settings;
+  // Everything starts on: an AI that isn't installed yet costs nothing and
+  // shows up by itself once it is.
+  const agents = {};
+  for (const a of detect.agents) agents[a.agent] = settings.agents[a.agent] !== false;
+  state.setup = {
+    step: 0,
+    detect,
+    agents,
+    folderChoices: [...detect.folders],
+    folders: new Set(settings.folders),
+    lookbackHours: settings.lookbackHours,
+    notify: { ...settings.notify },
+    startWithWindows: settings.startWithWindows,
+  };
+  for (const f of settings.folders) {
+    if (!state.setup.folderChoices.some((c) => c.path.toLowerCase() === f.toLowerCase())) state.setup.folderChoices.push({ path: f, sessions: 0 });
+  }
+  renderSetup();
+  $('setup').hidden = false;
+  $('setupNext').focus();
+}
+
+function renderSetup() {
+  const w = state.setup;
+  const step = SETUP_STEPS[w.step];
+  const last = w.step === SETUP_STEPS.length - 1;
+  $('setupStep').textContent = `Step ${w.step + 1} of ${SETUP_STEPS.length}`;
+  $('setupTitle').textContent = step.title;
+  $('setupLead').textContent = step.lead;
+  $('setupBody').innerHTML = step.render(w);
+  $('setupBack').hidden = w.step === 0;
+  $('setupNext').textContent = last ? 'Start watching' : 'Next';
+}
+
+async function finishSetup(skip) {
+  const w = state.setup;
+  const patch = skip
+    ? { setupDone: true }
+    : {
+        setupDone: true,
+        agents: w.agents,
+        folders: w.folderChoices.map((f) => f.path).filter((p) => w.folders.has(p)),
+        lookbackHours: w.lookbackHours,
+        notify: w.notify,
+        startWithWindows: w.startWithWindows,
+      };
+  state.settings = await window.watch.setSettings(patch);
+  state.setup = null;
+  $('setup').hidden = true;
+}
+
+$('setupNext').addEventListener('click', () => {
+  if (state.setup.step === SETUP_STEPS.length - 1) return finishSetup(false);
+  state.setup.step++;
+  renderSetup();
+});
+$('setupBack').addEventListener('click', () => {
+  state.setup.step--;
+  renderSetup();
+});
+$('setupSkip').addEventListener('click', () => finishSetup(true));
+$('setup').addEventListener('change', (e) => {
+  const w = state.setup;
+  const t = e.target;
+  if (t.dataset.setupAgent) w.agents[t.dataset.setupAgent] = t.checked;
+  else if (t.dataset.setupFolder) {
+    const p = w.folderChoices[Number(t.dataset.setupFolder)].path;
+    if (t.checked) w.folders.add(p);
+    else w.folders.delete(p);
+  } else if (t.id === 'setupLookback') w.lookbackHours = Number(t.value);
+  else if (t.id === 'setupNotifyAttention') w.notify.attention = t.checked;
+  else if (t.id === 'setupNotifyFinished') w.notify.finished = t.checked;
+  else if (t.id === 'setupStartWithWindows') w.startWithWindows = t.checked;
+});
+$('setup').addEventListener('click', async (e) => {
+  if (e.target.id !== 'setupAddFolder') return;
+  const f = await window.watch.pickFolder();
+  if (!f) return;
+  const w = state.setup;
+  if (!w.folderChoices.some((c) => c.path.toLowerCase() === f.toLowerCase())) w.folderChoices.push({ path: f, sessions: 0 });
+  w.folders.add(w.folderChoices.find((c) => c.path.toLowerCase() === f.toLowerCase()).path);
+  renderSetup();
+});
 
 // ── global wiring ────────────────────────────────────────────────────────────
 
@@ -1188,5 +1330,6 @@ setInterval(() => {
 
 renderTaskPick();
 window.watch.state().then(onSnapshot);
+if (!POPOUT) window.watch.getSettings().then((s) => !s.setupDone && openSetup());
 timelineLoop();
 window.addEventListener('resize', drawTimeline);

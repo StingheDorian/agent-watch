@@ -344,6 +344,24 @@
             </select>
           </label>
         </section>
+        <section><button id="rerunSetup" class="link">Run first-time setup again</button></section>
+      </div>
+    </div>
+
+    <!-- first-run setup -->
+    <div id="setup" class="panel-veil setup-veil" hidden>
+      <div class="setup" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+        <p class="eyebrow" id="setupStep"></p>
+        <h1 id="setupTitle"></h1>
+        <p class="note" id="setupLead"></p>
+        <div id="setupBody" class="setup-body"></div>
+        <div class="setup-foot">
+          <button class="link" id="setupSkip">Skip setup</button>
+          <span>
+            <button class="btn" id="setupBack">Back</button>
+            <button class="btn primary" id="setupNext">Next</button>
+          </span>
+        </div>
       </div>
     </div>
 

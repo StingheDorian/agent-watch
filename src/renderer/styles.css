@@ -357,6 +357,21 @@ button:disabled { opacity: 0.4; cursor: default; }
 .opts { display: flex; flex-direction: column; }
 .folders .folder { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; font-family: var(--mono); font-size: 11.5px; color: var(--soft); border-bottom: 1px solid var(--line); }
 
+/* first-run setup: a centered card over the veil */
+.setup-veil { z-index: 30; justify-content: center; align-items: center; }
+.setup { width: min(520px, 92vw); max-height: 88vh; display: flex; flex-direction: column; padding: 22px 26px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.14); animation: appear 0.16s ease-out; user-select: text; }
+.setup .note { margin: 4px 0 12px; }
+.setup-body { flex: 1; min-height: 0; overflow-y: auto; }
+.setup-row { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--soft); }
+.setup-row input { accent-color: var(--ink); }
+.setup-row .grow { flex: 1; min-width: 0; }
+.setup-row .grow small { display: block; color: var(--muted); font-size: 11.5px; }
+.setup-row .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11.5px; }
+.setup-row.missing { opacity: 0.6; }
+.setup-body > .link { margin-top: 10px; }
+.setup-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 16px; }
+.setup-foot > span { display: flex; gap: 8px; }
+
 @media (max-width: 1250px) {
   .app { grid-template-columns: minmax(0, 1fr) 320px; }
 }
