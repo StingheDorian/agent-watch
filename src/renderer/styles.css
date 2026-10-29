@@ -323,8 +323,14 @@ button:disabled { opacity: 0.4; cursor: default; }
 .recap-agents { display: flex; flex-wrap: wrap; gap: 8px; }
 .recap-agents > span { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; }
 .recap-task { margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
-.recap-task > header { display: flex; justify-content: space-between; gap: 10px; }
-.recap-task > header span { color: var(--muted); font-size: 11px; text-transform: capitalize; }
+.recap-task > header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.recap-task > header b { flex: 1; min-width: 0; }
+.recap-task > header span { flex: none; }
+.recap-task details { margin: 4px 0 0; }
+.recap-requests { margin: 4px 0 0; padding-left: 18px; color: var(--soft); font-size: 12px; }
+.recap-task > .link[data-open] { margin-top: 6px; }
+.recap-actions { display: flex; align-items: center; gap: 8px; }
+.recap-task > header span { color: var(--muted); font-size: 11px; }
 .recap-task > p:not(.note) { margin: 6px 0; color: var(--soft); font-size: 12px; }
 .recap-files { list-style: none; margin: 6px 0 0; padding: 0; }
 .recap-files li { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); font-size: 11px; }

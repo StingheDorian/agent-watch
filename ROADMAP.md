@@ -17,7 +17,7 @@ at the right moment, without noise.
 - [ ] Merge Board tasks, Workspaces and Room into a Mission: goal + folder + chosen AIs, each working, discussing or reviewing.
 
 ## 4. Show what got done
-- [ ] End-of-day recap: agents, files changed, tokens, one line per task with its diff.
+- [x] End-of-day recap: agents, files changed, tokens, one line per task with its diff; grouped by project, with Copy for a stand-up note.
 - [x] Review after a task: see task-scoped changes, Keep or guarded Undo (Git; only from a clean baseline, only unchanged task files, protecting other edits).
 
 ## 5. A real app

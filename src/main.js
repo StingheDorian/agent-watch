@@ -4,6 +4,7 @@ const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { Monitor, ADAPTERS } = require('./core/monitor');
 const setup = require('./core/setup');
+const { buildRecap } = require('./core/recap');
 const { Bridge } = require('./core/bridge');
 const { Live } = require('./core/live');
 const { Launcher } = require('./core/launcher');
@@ -484,69 +485,7 @@ function registerIpc() {
 }
 
 function todayRecap(now = Date.now()) {
-  const start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  const from = start.getTime();
-  const sessions = monitor.allSessions().filter((session) => session.agent !== 'folders');
-  const touched = new Map();
-  const byAgent = {};
-  const active = [];
-  for (const session of sessions) {
-    const tokenCount = session.tokenLog.reduce((sum, [ts, n]) => sum + (ts >= from && ts <= now ? n : 0), 0);
-    const files = new Map();
-    for (const event of session.events) {
-      if (event.kind !== 'tool' || !event.edit || event.ts < from || event.ts > now) continue;
-      for (const file of event.files || []) {
-        if (!insideFolder(session.cwd || path.dirname(file), file)) continue;
-        const key = norm(file);
-        const entry = files.get(key) || { path: file, edits: 0, last: 0, agents: [], sessions: [], cwd: session.cwd || path.dirname(file) };
-        entry.edits++;
-        entry.last = Math.max(entry.last, event.ts);
-        if (!entry.agents.includes(session.agent)) entry.agents.push(session.agent);
-        if (!entry.sessions.includes(session.id)) entry.sessions.push(session.id);
-        files.set(key, entry);
-      }
-    }
-    const edits = [...files.values()];
-    const hadWork = tokenCount > 0 || edits.length > 0 || session.lastActivity >= from;
-    if (!hadWork) continue;
-    byAgent[session.agent] = (byAgent[session.agent] || 0) + tokenCount;
-    for (const file of edits) {
-      const key = norm(file.path);
-      const entry = touched.get(key) || { ...file, agents: [], sessions: [], cwd: session.cwd || path.dirname(file.path) };
-      entry.edits += file.edits;
-      entry.last = Math.max(entry.last, file.last);
-      if (!entry.agents.includes(session.agent)) entry.agents.push(session.agent);
-      if (!entry.sessions.includes(session.id)) entry.sessions.push(session.id);
-      touched.set(key, entry);
-    }
-    if (['working', 'attention'].includes(session.status().key)) active.push({ id: session.id, title: session.summary(now).title, agent: session.agent, status: session.status(now).key });
-  }
-  const tasks = cowork.state().tasks
-    .filter((task) => task.createdAt >= from || task.updatedAt >= from || task.runs.some((run) => run.startedAt >= from || run.endedAt >= from))
-    .map((task) => ({
-      id: task.id,
-      missionId: task.missionId || null,
-      mission: cowork.spaces.find((space) => space.id === task.missionId)?.name || '',
-      title: task.title,
-      status: task.status,
-      cwd: task.cwd,
-      agents: task.agents,
-      reply: [...task.runs].reverse().find((run) => run.lastReply)?.lastReply || '',
-      runs: task.runs.map((run) => ({ agent: run.agent, sessionId: run.sessionId, state: run.state, error: run.error || '' })),
-    }));
-  const tokensByAgent = { ...byAgent };
-  const totalTokens = Object.values(tokensByAgent).reduce((sum, count) => sum + count, 0);
-  return {
-    date: start.toLocaleDateString(),
-    from,
-    to: now,
-    tokens: totalTokens,
-    tokensByAgent,
-    files: [...touched.values()].sort((a, b) => b.last - a.last).slice(0, 100),
-    tasks,
-    active,
-  };
+  return buildRecap({ sessions: monitor.allSessions(), tasks: cowork.state().tasks, spaces: cowork.spaces, now });
 }
 
 function openInVSCode(target, line) {

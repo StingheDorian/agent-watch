@@ -829,3 +829,47 @@ test('setup wizard counts recent logs per AI and suggests real project folders, 
     for (const dir of cleanup) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+test('recap gives each session one line: today’s requests, time worked, tokens and files; board-task runs stay with their task', () => {
+  const { buildRecap } = require('./core/recap');
+  const now = new Date(2026, 9, 29, 18, 0).getTime();
+  const at = (h, m = 0) => new Date(2026, 9, 29, h, m).getTime();
+  const cwd = path.resolve('/proj');
+  const make = (id, agent) => {
+    const s = new Session({ id, agent, file: '' });
+    s.cwd = cwd;
+    return s;
+  };
+
+  const solo = make('claude:a', 'claude');
+  solo.userPrompt(at(0, 0) - 3600_000, 'yesterday’s ask'); // before midnight: not today
+  solo.endTurn(at(0, 0) - 1800_000);
+  solo.userPrompt(at(9), 'Fix the login bug');
+  solo.toolStart(at(9, 5), { tool: 'Edit', text: 'login.js', label: 'Edit login.js', files: [path.join(cwd, 'login.js')], edit: true });
+  solo.addTokens(at(9, 5), 1200);
+  solo.reply(at(9, 30), 'Fixed: the token was compared before trimming.');
+  solo.endTurn(at(9, 30));
+  solo.userPrompt(at(14), 'Add a test for it');
+  solo.endTurn(at(14, 10));
+
+  const hub = make('codex:b', 'codex');
+  hub.userPrompt(at(11), 'board work');
+  hub.endTurn(at(11, 5));
+
+  const stale = make('copilot:c', 'copilot');
+  stale.userPrompt(at(0, 0) - 7200_000, 'old');
+  stale.endTurn(at(0, 0) - 7000_000);
+
+  const tasks = [{ id: 't1', title: 'Board task', status: 'done', agents: ['codex'], createdAt: at(10), updatedAt: at(11, 5), runs: [{ agent: 'codex', sessionId: 'codex:b', startedAt: at(11), endedAt: at(11, 5) }] }];
+  const recap = buildRecap({ sessions: [solo, hub, stale], tasks, now });
+
+  assert.deepEqual(recap.sessions.map((s) => s.id), ['claude:a']);
+  const line = recap.sessions[0];
+  assert.deepEqual(line.requests, ['Fix the login bug', 'Add a test for it']);
+  assert.equal(line.workedMs, 40 * 60_000);
+  assert.equal(line.tokens, 1200);
+  assert.equal(line.reply, 'Fixed: the token was compared before trimming.');
+  assert.deepEqual(line.files, [path.join(cwd, 'login.js')]);
+  assert.deepEqual(recap.tasks.map((task) => task.id), ['t1']);
+  assert.deepEqual(recap.tokensByAgent, { claude: 1200 });
+  assert.deepEqual(recap.files.map((f) => [path.basename(f.path), f.edits, f.sessions]), [['login.js', 1, ['claude:a']]]);
+});

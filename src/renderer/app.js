@@ -486,39 +486,102 @@ $('taskReviewUndo').addEventListener('click', async () => {
   }
 });
 
+const STATUS_WORDS = { working: 'Working', attention: 'Needs you', finished: 'Finished', stalled: 'Stalled', idle: 'Idle' };
+
+// Sessions grouped by project, busiest project first.
+function recapProjects(recap) {
+  const groups = new Map();
+  for (const s of recap.sessions) {
+    const key = s.project || 'No folder';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  const worked = (list) => list.reduce((n, s) => n + s.workedMs, 0);
+  return [...groups.entries()].sort((a, b) => worked(b[1]) - worked(a[1]));
+}
+
+function recapMeta(s) {
+  return [STATUS_WORDS[s.status] || s.status, s.workedMs >= 60_000 && `worked ${dur(s.workedMs)}`, s.tokens && `${num(s.tokens)} tokens`, s.files.length && `${s.files.length} file${s.files.length === 1 ? '' : 's'}`]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 async function renderRecap() {
   $('recapBody').innerHTML = '<p class="note">Loading today’s recap…</p>';
   try {
     const recap = await window.watch.todayRecap();
+    state.recap = recap;
     $('recapTitle').textContent = `Today · ${recap.date}`;
     const agents = Object.entries(recap.tokensByAgent).sort((a, b) => b[1] - a[1]);
+    const byPath = new Map(recap.files.map((file) => [file.path, file]));
     const filesFor = (sessionIds) => recap.files.filter((file) => file.sessions.some((id) => sessionIds.includes(id)));
-    const fileRows = (files, key) => files.length
-      ? `<ul class="recap-files">${files.map((file) => `<li><span>${esc(basename(file.path))}</span><small>${esc(file.agents.map((agent) => agentOf(agent).label).join(', '))} · ${file.edits} edit${file.edits === 1 ? '' : 's'}</small><button class="link" data-recap-diff="${esc(file.path)}" data-recap-folder="${esc(file.cwd)}">diff</button></li>`).join('')}</ul>`
-      : '<p class="note">No file edits recorded today.</p>';
+    const fileRows = (files) => files.length
+      ? `<ul class="recap-files">${files.map((file) => `<li><span title="${esc(file.path)}">${esc(basename(file.path))}</span><small>${esc(file.agents.map((agent) => agentOf(agent).label).join(', '))} · ${file.edits} edit${file.edits === 1 ? '' : 's'}</small><button class="link" data-recap-diff="${esc(file.path)}" data-recap-folder="${esc(file.cwd)}">diff</button></li>`).join('')}</ul>`
+      : '';
+    const sessionCard = (s) => {
+      const more = s.requests.length > 1 ? `<details><summary class="link">${s.requests.length - 1} more request${s.requests.length === 2 ? '' : 's'} today</summary><ul class="recap-requests">${s.requests.slice(1).map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>` : '';
+      return `<section class="recap-task">
+        <header>${avatar(s.agent)}<b>${esc(s.requests[0] || s.title)}</b><span>${esc(recapMeta(s))}</span></header>
+        ${more}
+        ${s.reply ? `<p>${esc(s.reply)}</p>` : ''}
+        ${fileRows(s.files.map((p) => byPath.get(p)).filter(Boolean))}
+        <button class="link" data-open="${esc(s.id)}">Open session</button>
+      </section>`;
+    };
+    const tasksHtml = recap.tasks.map((task) => {
+      const sessionIds = task.runs.map((run) => run.sessionId).filter(Boolean);
+      return `<section class="recap-task"><header><b>${esc(task.mission || task.title)}</b><span>${esc(task.status)}</span></header>${task.mission ? `<p class="note">${esc(task.title)} · ${esc(task.agents.map((agent) => agentOf(agent).label).join(', '))}</p>` : ''}${task.reply ? `<p>${esc(task.reply)}</p>` : ''}${fileRows(filesFor(sessionIds))}</section>`;
+    }).join('');
+    const listed = new Set([...recap.sessions.map((s) => s.id), ...recap.tasks.flatMap((task) => task.runs.map((run) => run.sessionId))]);
+    const loose = recap.files.filter((file) => !file.sessions.some((id) => listed.has(id)));
+    const workedMs = recap.sessions.reduce((n, s) => n + s.workedMs, 0);
     $('recapBody').innerHTML = `
       <div class="recap-stats">
-        <div><b>${num(recap.tokens)}</b><span>tokens today</span></div>
+        <div><b>${recap.sessions.length + recap.tasks.length}</b><span>tasks today</span></div>
+        <div><b>${workedMs >= 60_000 ? dur(workedMs) : '—'}</b><span>agents working</span></div>
         <div><b>${recap.files.length}</b><span>files edited</span></div>
-        <div><b>${recap.tasks.length}</b><span>tasks touched</span></div>
-        <div><b>${recap.active.length}</b><span>active now</span></div>
+        <div><b>${num(recap.tokens)}</b><span>tokens</span></div>
       </div>
-      <h2>By agent</h2>
-      ${agents.length ? `<div class="recap-agents">${agents.map(([agent, tokens]) => `<span>${avatar(agent)} ${esc(agentOf(agent).label)} <b>${num(tokens)}</b></span>`).join('')}</div>` : '<p class="note">No token usage recorded today.</p>'}
-      <h2>Tasks and Missions</h2>
-      ${recap.tasks.length ? recap.tasks.map((task) => {
-        const sessionIds = task.runs.map((run) => run.sessionId).filter(Boolean);
-        const files = filesFor(sessionIds);
-        return `<section class="recap-task"><header><b>${esc(task.mission || task.title)}</b><span>${esc(task.status)}</span></header>${task.mission ? `<p class="note">${esc(task.title)} · ${esc(task.agents.map((agent) => agentOf(agent).label).join(', '))}</p>` : ''}${task.reply ? `<p>${esc(task.reply)}</p>` : ''}${fileRows(files, task.id)}</section>`;
-      }).join('') : '<p class="note">No tasks recorded today.</p>'}
-      <h2>Other changed files</h2>
-      ${fileRows(recap.files.filter((file) => !recap.tasks.some((task) => task.runs.some((run) => file.sessions.includes(run.sessionId)))), 'other')}`;
+      ${agents.length ? `<div class="recap-agents">${agents.map(([agent, tokens]) => `<span>${avatar(agent)} ${esc(agentOf(agent).label)} <b>${num(tokens)}</b></span>`).join('')}</div>` : ''}
+      ${recap.tasks.length ? `<h2>Board tasks</h2>${tasksHtml}` : ''}
+      ${recapProjects(recap).map(([project, list]) => `<h2>${esc(project)}</h2>${list.map(sessionCard).join('')}`).join('')}
+      ${!recap.sessions.length && !recap.tasks.length ? '<p class="note">Nothing yet today. Agent work shows up here as it happens.</p>' : ''}
+      ${loose.length ? `<h2>Other changed files</h2>${fileRows(loose)}` : ''}`;
   } catch (err) {
     $('recapBody').innerHTML = `<p class="err">${esc(errText(err))}</p>`;
   }
 }
 
+// Plain text for a stand-up note or a chat message.
+function recapText(recap) {
+  const workedMs = recap.sessions.reduce((n, s) => n + s.workedMs, 0);
+  const out = [`Today · ${recap.date}`, [`${recap.sessions.length + recap.tasks.length} tasks`, workedMs >= 60_000 && `agents worked ${dur(workedMs)}`, `${recap.files.length} files edited`, `${num(recap.tokens)} tokens`].filter(Boolean).join(' · ')];
+  if (recap.tasks.length) {
+    out.push('', 'Board tasks');
+    for (const task of recap.tasks) out.push(`- ${task.mission ? task.mission + ': ' : ''}${task.title} (${task.status})`);
+  }
+  for (const [project, list] of recapProjects(recap)) {
+    out.push('', project);
+    for (const s of list) {
+      out.push(`- ${agentOf(s.agent).label}: ${s.requests[0] || s.title} (${recapMeta(s)})`);
+      for (const r of s.requests.slice(1)) out.push(`  - ${r}`);
+      if (s.files.length) out.push(`  Files: ${s.files.map(basename).join(', ')}`);
+    }
+  }
+  return out.join('\n');
+}
+
 $('recapBtn').addEventListener('click', () => openSheet('recap'));
+$('recapCopy').addEventListener('click', async () => {
+  if (!state.recap) return;
+  try {
+    await navigator.clipboard.writeText(recapText(state.recap));
+    $('recapCopy').textContent = 'Copied';
+  } catch {
+    $('recapCopy').textContent = 'Copy failed';
+  }
+  setTimeout(() => ($('recapCopy').textContent = 'Copy'), 1600);
+});
 $('recapBody').addEventListener('click', async (e) => {
   const button = e.target.closest('[data-recap-diff]');
   if (!button) return;
