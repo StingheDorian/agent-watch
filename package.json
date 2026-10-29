@@ -8,6 +8,7 @@
     "start": "electron .",
     "dist:win": "electron-builder --win nsis",
     "pack:win": "electron-builder --win dir",
+    "release:win": "npm run dist:win && node scripts/release.js",
     "check": "node src/selftest.js",
     "test": "node --test src/regression.test.js"
   },
