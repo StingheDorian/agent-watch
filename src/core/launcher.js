@@ -5,7 +5,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
+const { IS_WIN, configDir, which } = require('./platform');
 
 const PS_DIR = path.join(__dirname, 'ps');
 const SAFE_MODES = new Set(['auto', 'acceptEdits', 'manual', 'plan']);
@@ -28,6 +29,7 @@ function run(cmd, args, opts = {}) {
 }
 
 function powershell(script, args = [], wait = true) {
+  if (!IS_WIN) return wait ? Promise.resolve({ code: -1, out: '', err: 'PowerShell is Windows-only.' }) : null;
   const bundledScript = path.join(process.resourcesPath, 'ps', script);
   const scriptPath = fs.existsSync(bundledScript) ? bundledScript : path.join(PS_DIR, script);
   const argv = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args];
@@ -41,21 +43,60 @@ function stripAnsi(s) {
 }
 
 function findCode() {
+  if (!IS_WIN) return which('code');
   const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const candidates = [
     path.join(local, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft VS Code', 'bin', 'code.cmd'),
     path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft VS Code', 'bin', 'code.cmd'),
   ];
-  const found = candidates.find((p) => fs.existsSync(p));
-  if (found) return found;
-  try {
-    const result = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['code'], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
-    const fromPath = result.status === 0 ? result.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : null;
-    return fromPath && fs.existsSync(fromPath) ? fromPath : null;
-  } catch {
-    return null;
+  return candidates.find((p) => fs.existsSync(p)) || which('code');
+}
+
+// Starts VS Code. code.cmd on Windows needs the shell (every argument is quoted
+// and stripped of quotes); elsewhere `code` is a real executable, so no shell
+// sees the folder names at all.
+function spawnCode(code, args) {
+  if (IS_WIN) return spawn(`"${code}"`, args.map((arg) => `"${String(arg).replace(/"/g, '')}"`), { shell: true, detached: true, stdio: 'ignore', windowsHide: true });
+  return spawn(code, args, { detached: true, stdio: 'ignore' });
+}
+
+// Linux desktop apps: .desktop launchers whose name matches, as
+// [{ name, appId, process }] like list-apps.ps1. appId is the launcher's path.
+const APP_PATTERN = /ChatGPT|Claude|Codex|Cursor|Windsurf/i;
+function listLinuxApps() {
+  const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  const dataDirs = (process.env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(':');
+  const dirs = [dataHome, ...dataDirs, '/var/lib/snapd/desktop', '/var/lib/flatpak/exports/share', path.join(dataHome, 'flatpak', 'exports', 'share')].map((d) =>
+    path.join(d, 'applications')
+  );
+  const seen = new Set();
+  const out = [];
+  for (const dir of dirs) {
+    let files = [];
+    try {
+      files = fs.readdirSync(dir).filter((f) => f.endsWith('.desktop'));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      if (seen.has(f)) continue; // the first directory wins, like the desktop does
+      seen.add(f);
+      let text;
+      try {
+        text = fs.readFileSync(path.join(dir, f), 'utf8');
+      } catch {
+        continue;
+      }
+      const entry = text.split(/^\[/m).find((sec) => sec.startsWith('Desktop Entry]')) || '';
+      const get = (k) => (new RegExp(`^${k}=(.*)$`, 'm').exec(entry) || [])[1];
+      const name = get('Name');
+      if (!name || !APP_PATTERN.test(name) || /^(true)$/i.test(get('NoDisplay') || '') || get('Type') !== 'Application') continue;
+      const exec = (get('Exec') || '').split(/\s+/)[0];
+      out.push({ name, appId: path.join(dir, f), process: exec ? path.basename(exec) : null });
+    }
   }
+  return out;
 }
 
 class Launcher {
@@ -79,8 +120,7 @@ class Launcher {
     return new Promise((resolve, reject) => {
       let child;
       try {
-        const quoted = args.map((arg) => `"${String(arg).replace(/"/g, '')}"`);
-        child = spawn(`"${this.code}"`, quoted, { shell: true, detached: true, stdio: 'ignore', windowsHide: true });
+        child = spawnCode(this.code, args);
       } catch (err) {
         return reject(new Error(`Could not open VS Code: ${err.message}`));
       }
@@ -96,6 +136,7 @@ class Launcher {
 
   async listApps(refresh = false) {
     if (this.apps && !refresh) return this.apps;
+    if (!IS_WIN) return (this.apps = listLinuxApps());
     const r = await powershell('list-apps.ps1');
     try {
       this.apps = JSON.parse(r.out.trim() || '[]');
@@ -108,6 +149,11 @@ class Launcher {
   async launchApp(appId, minimize) {
     const app = (await this.listApps()).find((a) => a.appId === appId);
     if (!app) throw new Error('Unknown app.');
+    // Minimising another app's window isn't possible from outside on Wayland, so it's Windows-only.
+    if (!IS_WIN) {
+      spawn('gio', ['launch', app.appId], { detached: true, stdio: 'ignore' }).unref();
+      return true;
+    }
     spawn('explorer.exe', [`shell:AppsFolder\\${app.appId}`], { detached: true, stdio: 'ignore' }).unref();
     if (minimize && app.process) powershell('minimize.ps1', ['-Process', app.process], false);
     return true;
@@ -172,15 +218,14 @@ class Launcher {
       },
     };
     fs.writeFileSync(file, JSON.stringify(workspace, null, 2));
-    // code.cmd needs the shell; every argument here is a path we generated.
-    spawn(`"${this.code}"`, ['-n', `"${file}"`], { shell: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    spawnCode(this.code, ['-n', file]).unref();
     if (minimize) powershell('minimize.ps1', ['-Title', tag, '-TimeoutSec', '40'], false);
     return { workspace: file };
   }
 
   // VS Code only honours this as a user setting, so we read/write it there.
   vscodeSettingsFile() {
-    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Code', 'User', 'settings.json');
+    return path.join(configDir(), 'Code', 'User', 'settings.json');
   }
 
   autoTasksEnabled() {

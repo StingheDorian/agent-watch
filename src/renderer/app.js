@@ -1062,7 +1062,7 @@ const SETUP_STEPS = [
       </label>
       <label class="check"><input type="checkbox" id="setupNotifyAttention" ${w.notify.attention ? 'checked' : ''}/> Notify me when an agent needs me</label>
       <label class="check"><input type="checkbox" id="setupNotifyFinished" ${w.notify.finished ? 'checked' : ''}/> Notify me when an agent finishes</label>
-      <label class="check"><input type="checkbox" id="setupStartWithWindows" ${w.startWithWindows ? 'checked' : ''}/> Start Agent Watch when I sign in to Windows</label>`,
+      <label class="check"><input type="checkbox" id="setupStartWithWindows" ${w.startWithWindows ? 'checked' : ''}/> Start Agent Watch when I sign in</label>`,
   },
 ];
 

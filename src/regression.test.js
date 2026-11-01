@@ -629,7 +629,8 @@ test('Ollama refuses a follow-up while the first request is still running', asyn
   assert.doesNotThrow(() => bridge.send({ agent: 'ollama', sessionId: started[0].raw, text: 'now fine' }));
 });
 
-test('monitor follows a Codex log that gets compressed', () => {
+// zstd arrived in Node 22.15; Electron ships a newer Node, plain `node` may not.
+test('monitor follows a Codex log that gets compressed', { skip: !zlib.zstdCompressSync && 'needs Node 22.15+ for zstd' }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-test-'));
   const original = ADAPTERS.map(a => a.discover);
   try {
@@ -677,9 +678,12 @@ test('collision alarm: strangers on one file trigger it, teammates do not', () =
       session.toolStart(now, { tool: 'Edit', text: 'x', label: 'Edit', files: [file], edit: true });
       monitor.tracked.set(id, { session, tail: { file: '', read: () => [] }, adapter: { agent }, state: {} });
     };
-    add('claude:a', 'claude', 'C:\\proj\\bridge.js');
-    add('copilot:b', 'copilot', 'c:/proj/bridge.js'); // same file, other spelling
-    add('claude:c', 'claude', 'C:\\proj\\other.js');
+    // Windows paths are case-insensitive, so there the second session spells the file differently.
+    const win = process.platform === 'win32';
+    const bridgeFile = win ? 'C:\\proj\\bridge.js' : '/proj/bridge.js';
+    add('claude:a', 'claude', bridgeFile);
+    add('copilot:b', 'copilot', win ? 'c:/proj/bridge.js' : '/proj/bridge.js'); // same file, other spelling on Windows
+    add('claude:c', 'claude', win ? 'C:\\proj\\other.js' : '/proj/other.js');
     const alarms = [];
     monitor.on('collision', c => alarms.push(c));
     monitor.checkCollisions(false);
@@ -693,7 +697,7 @@ test('collision alarm: strangers on one file trigger it, teammates do not', () =
     assert.equal(monitor.findCollisions().length, 0);
     // A read never counts, only edits.
     monitor.teamOf = null;
-    monitor.tracked.get('claude:c').session.toolStart(now, { tool: 'Read', text: 'x', label: 'Read', files: ['C:\\proj\\bridge.js'] });
+    monitor.tracked.get('claude:c').session.toolStart(now, { tool: 'Read', text: 'x', label: 'Read', files: [bridgeFile] });
     assert.equal(monitor.findCollisions().length, 1);
   } finally {
     ADAPTERS.forEach((a, i) => a.discover = original[i]);

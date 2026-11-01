@@ -47,6 +47,21 @@ The installer is written to `release/`. `npm run pack:win` creates an unpacked W
 
 `npm run check` runs the log parsers headless and prints every session found, which is handy after an agent updates its log format.
 
+## Install on Linux
+
+Two packages are built for x64 Linux (tested on Ubuntu with GNOME):
+- **`.deb`** (Ubuntu, Debian, Mint): `sudo apt install ./Agent-Watch-<version>-amd64.deb`. Adds Agent Watch to the app menu. Remove it with `sudo apt remove agent-watch`.
+- **AppImage** (any distribution): `chmod +x Agent-Watch-<version>-x86_64.AppImage`, then run it. Needs `libfuse2` (`sudo apt install libfuse2t64` on Ubuntu 24.04 and later).
+
+To build them from a checkout, install Node.js 20 or later, then run `npm ci` and `npm run dist:linux`. Both files are written to `release/`; `npm run pack:linux` creates an unpacked build for local testing.
+
+What differs from Windows:
+- Paths follow Linux conventions: Copilot Chat sessions and VS Code settings come from `~/.config/Code`, Ollama's log from `~/.ollama/logs/server.log` (written by `ollama serve`; the systemd service logs to the journal instead, so only the local API is read then). Claude Code and Codex are found in `~/.local/bin` or on `PATH`.
+- PC resources read `/proc`. Graphics memory is shown for NVIDIA (`nvidia-smi`) and AMD cards; integrated Intel graphics report none, as on Windows.
+- **Desktop apps** are found through their app-menu launchers (`.desktop` files). Opening them minimised isn't supported, because Wayland doesn't let one app minimise another's window.
+- **Start when I sign in** writes `~/.config/autostart/agent-watch.desktop`.
+- The tray icon needs a desktop with tray support. Ubuntu has it built in; on plain GNOME install the *AppIndicator* extension, or turn off **close to tray** so closing the window quits the app.
+
 ## Colony
 
 The home screen. Every session is an ink creature: busy ones are large and gather in the middle, idle ones are small seeds drifting around the edge, and sessions in the same project are joined by thin ink threads. Every step an agent takes flies in as a droplet and feeds its creature. Creatures reach toward your mouse. Click one to open its focus view; **colony** in the title bar or <kbd>Esc</kbd> brings you back.

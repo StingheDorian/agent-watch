@@ -1,22 +1,88 @@
 // PC resources: whole-system CPU/RAM plus CPU/RAM per agent, where an agent
 // is a root process and everything it spawned (shells, builds, test runners).
-// Process data comes from one long-lived PowerShell sampler (ps/procs.ps1).
+// Process data comes from one long-lived PowerShell sampler (ps/procs.ps1)
+// on Windows and from /proc on Linux.
 
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { EventEmitter } = require('events');
 
 const INTERVAL_MS = 2000;
 const HISTORY = 90; // samples kept for sparklines (~3 minutes)
 
 // Desktop apps worth showing on their own line, by root process name.
+// Windows names end in .exe; Linux uses the bare name (/proc/<pid>/comm).
 const APPS = [
-  { key: 'vscode', label: 'VS Code', match: /^code\.exe$/i },
-  { key: 'chatgpt', label: 'ChatGPT / Codex app', match: /^chatgpt( classic)?\.exe$/i },
-  { key: 'claudeapp', label: 'Claude app', match: /^claude\.exe$/i, desktopOnly: true },
+  { key: 'vscode', label: 'VS Code', match: /^code(\.exe)?$/i },
+  { key: 'chatgpt', label: 'ChatGPT / Codex app', match: /^chatgpt( classic)?(\.exe)?$/i },
+  { key: 'claudeapp', label: 'Claude app', match: /^claude(-desktop)?(\.exe)?$/i, desktopOnly: true },
 ];
+
+// One /proc snapshot in the same CSV format procs.ps1 prints.
+function getconf(name, fallback) {
+  try {
+    const n = Number(spawnSync('getconf', [name], { encoding: 'utf8', timeout: 2000 }).stdout);
+    return n > 0 ? n : fallback;
+  } catch {
+    return fallback;
+  }
+}
+let CLK_TCK = 0;
+let PAGE_SIZE = 0;
+function procSnapshot() {
+  if (!CLK_TCK) CLK_TCK = getconf('CLK_TCK', 100);
+  if (!PAGE_SIZE) PAGE_SIZE = getconf('PAGESIZE', 4096);
+  let lines = '';
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    let stat;
+    try {
+      stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    } catch {
+      continue; // exited between readdir and read
+    }
+    // "pid (comm) state ppid ..."; comm may itself contain spaces or ")".
+    const open = stat.indexOf('(');
+    const close = stat.lastIndexOf(')');
+    const name = stat.slice(open + 1, close).replace(/,/g, ' ');
+    const f = stat.slice(close + 2).split(' '); // f[0] is field 3 (state)
+    const cpuMs = Math.round(((Number(f[11]) + Number(f[12])) * 1000) / CLK_TCK); // utime + stime
+    const memMb = Math.round((Number(f[21]) * PAGE_SIZE) / 2 ** 20); // rss
+    lines += `${pid},${f[1]},${cpuMs},${memMb},${name}\n`;
+  }
+  return lines;
+}
+
+// Graphics memory in bytes on Linux: NVIDIA via nvidia-smi, AMD via sysfs. Intel
+// integrated graphics share system RAM and report nothing, like on Windows.
+function linuxVram() {
+  try {
+    const r = spawnSync('nvidia-smi', ['--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 3000 });
+    if (r.status === 0) {
+      let used = 0;
+      let total = 0;
+      for (const line of r.stdout.trim().split(/\r?\n/)) {
+        const [u, t] = line.split(',').map((x) => Number(x) * 2 ** 20);
+        used += u || 0;
+        total = Math.max(total, t || 0);
+      }
+      return { used, total };
+    }
+  } catch {}
+  let used = 0;
+  let total = 0;
+  try {
+    for (const card of fs.readdirSync('/sys/class/drm').filter((c) => /^card\d+$/.test(c))) {
+      try {
+        used += Number(fs.readFileSync(`/sys/class/drm/${card}/device/mem_info_vram_used`, 'utf8'));
+        total = Math.max(total, Number(fs.readFileSync(`/sys/class/drm/${card}/device/mem_info_vram_total`, 'utf8')));
+      } catch {}
+    }
+  } catch {}
+  return { used, total };
+}
 
 class Resources extends EventEmitter {
   constructor() {
@@ -32,6 +98,7 @@ class Resources extends EventEmitter {
   }
 
   start() {
+    if (process.platform !== 'win32') return this.startLinux();
     this.startGpu();
     const bundledScript = path.join(process.resourcesPath, 'ps', 'procs.ps1');
     const script = fs.existsSync(bundledScript) ? bundledScript : path.join(__dirname, 'ps', 'procs.ps1');
@@ -75,8 +142,25 @@ class Resources extends EventEmitter {
     });
   }
 
+  startLinux() {
+    const sample = () => {
+      try {
+        this.ingest(procSnapshot());
+      } catch {}
+    };
+    const gpu = () => {
+      const v = linuxVram();
+      this.system.vramUsed = v.used / 2 ** 20;
+      this.system.vramTotal = v.total / 2 ** 20;
+    };
+    sample();
+    gpu();
+    this.timers = [setInterval(sample, INTERVAL_MS), setInterval(gpu, 3000)];
+  }
+
   stop() {
     this.stopped = true;
+    for (const t of this.timers || []) clearInterval(t);
     if (this.child) this.child.kill();
     if (this.gpu) this.gpu.kill();
   }
@@ -145,9 +229,9 @@ class Resources extends EventEmitter {
         if (!app.match.test(p.name)) continue;
         const parent = this.procs.get(p.ppid);
         if (parent && app.match.test(parent.name)) continue;
-        // claude.exe is also the CLI's name. The desktop app is Electron, so its
-        // root has claude.exe helper children (GPU, renderers); the CLI doesn't.
-        if (app.desktopOnly && !(this.children.get(p.pid) || []).some((c) => /^claude\.exe$/i.test((this.procs.get(c) || {}).name))) continue;
+        // claude(.exe) is also the CLI's name. The desktop app is Electron, so its
+        // root has same-named helper children (GPU, renderers); the CLI doesn't.
+        if (app.desktopOnly && !(this.children.get(p.pid) || []).some((c) => app.match.test((this.procs.get(c) || {}).name))) continue;
         roots.push(p.pid);
       }
       if (!roots.length) continue;

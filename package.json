@@ -3,12 +3,15 @@
   "version": "0.1.0",
   "description": "Desktop monitor for AI coding agents (Claude Code, Codex, GitHub Copilot, any tool editing your folders)",
   "main": "src/main.js",
+  "desktopName": "agent-watch.desktop",
   "private": true,
   "scripts": {
     "start": "electron .",
     "dist:win": "electron-builder --win nsis",
     "pack:win": "electron-builder --win dir",
     "release:win": "npm run dist:win && node scripts/release.js",
+    "dist:linux": "node scripts/linux-icon.js && electron-builder --linux AppImage deb",
+    "pack:linux": "node scripts/linux-icon.js && electron-builder --linux dir",
     "check": "node src/selftest.js",
     "test": "node --test src/regression.test.js"
   },
@@ -50,10 +53,27 @@
       "shortcutName": "Agent Watch",
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "build/icon.png",
+      "executableName": "agent-watch",
+      "synopsis": "Live monitor for AI coding agents",
+      "artifactName": "Agent-Watch-${version}-${arch}.${ext}",
+      "syncDesktopName": true
     }
   },
   "devDependencies": {
     "electron": "^38.8.6",
     "electron-builder": "^26.18.0"
-  }
+  },
+  "author": {
+    "name": "StingheDorian",
+    "email": "stinghe.dorian@gmail.com"
+  },
+  "homepage": "https://github.com/StingheDorian/agent-watch"
 }
