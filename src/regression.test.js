@@ -174,12 +174,14 @@ test('Room conversation autosaves and explicit Save Room flushes immediately', a
     cowork.roomSay('Remember this conversation', [], 0);
     await new Promise((resolve) => setTimeout(resolve, 360));
     const autosaved = JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8'));
-    assert.equal(autosaved.room.messages.at(-1).text, 'Remember this conversation');
-    assert.ok(autosaved.room.savedAt > 0);
+    const autosavedRoom = autosaved.rooms.find((room) => room.id === autosaved.activeRoomId);
+    assert.equal(autosavedRoom.messages.at(-1).text, 'Remember this conversation');
+    assert.ok(autosavedRoom.savedAt > 0);
 
     cowork.room.messages.push({ id: 'manual-entry', from: 'you', text: 'Save immediately', ts: Date.now() });
     const savedAt = cowork.saveRoom();
-    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8'));
+    const savedFile = JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8'));
+    const saved = { room: savedFile.rooms.find((room) => room.id === savedFile.activeRoomId) };
     assert.equal(saved.room.messages.at(-1).text, 'Save immediately');
     assert.equal(saved.room.title, 'Saved Room');
     assert.equal(saved.room.direction, 'Keep the notes');
@@ -654,13 +656,13 @@ test('a UTF-8 character split across two reads is decoded intact', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-test-'));
   try {
     const file = path.join(dir, 'log.jsonl');
-    const euro = Buffer.from('€'); // 3 bytes
+    const euro = Buffer.from('ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬'); // 3 bytes
     fs.writeFileSync(file, Buffer.concat([Buffer.from('price '), euro.subarray(0, 1)]));
     const tail = new LineTail(file);
     tail.offset = 0;
     assert.deepEqual(tail.read(), []);
     fs.appendFileSync(file, Buffer.concat([euro.subarray(1), Buffer.from(' 5\n')]));
-    assert.deepEqual(tail.read(), ['price € 5']);
+    assert.deepEqual(tail.read(), ['price ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ 5']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -829,7 +831,7 @@ test('setup wizard counts recent logs per AI and suggests real project folders, 
     for (const dir of cleanup) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-test('recap gives each session one line: today’s requests, time worked, tokens and files; board-task runs stay with their task', () => {
+test('recap gives each session one line: todayÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s requests, time worked, tokens and files; board-task runs stay with their task', () => {
   const { buildRecap } = require('./core/recap');
   const now = new Date(2026, 9, 29, 18, 0).getTime();
   const at = (h, m = 0) => new Date(2026, 9, 29, h, m).getTime();
@@ -841,7 +843,7 @@ test('recap gives each session one line: today’s requests, time worked, tokens
   };
 
   const solo = make('claude:a', 'claude');
-  solo.userPrompt(at(0, 0) - 3600_000, 'yesterday’s ask'); // before midnight: not today
+  solo.userPrompt(at(0, 0) - 3600_000, 'yesterdayÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s ask'); // before midnight: not today
   solo.endTurn(at(0, 0) - 1800_000);
   solo.userPrompt(at(9), 'Fix the login bug');
   solo.toolStart(at(9, 5), { tool: 'Edit', text: 'login.js', label: 'Edit login.js', files: [path.join(cwd, 'login.js')], edit: true });
@@ -872,4 +874,417 @@ test('recap gives each session one line: today’s requests, time worked, tokens
   assert.deepEqual(recap.tasks.map((task) => task.id), ['t1']);
   assert.deepEqual(recap.tokensByAgent, { claude: 1200 });
   assert.deepEqual(recap.files.map((f) => [path.basename(f.path), f.edits, f.sessions]), [['login.js', 1, ['claude:a']]]);
+});
+test('several Rooms: the old Room and Missions migrate (with a backup), and events go to the Room that asked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-rooms-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-rooms-folder-'));
+  const started = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop() {} };
+  try {
+    fs.writeFileSync(path.join(dir, 'cowork.json'), JSON.stringify({
+      room: { title: 'The APP', participants: ['codex'], messages: [{ id: 'm1', from: 'you', text: 'hello', ts: 1 }] },
+      spaces: [{ id: 's1', name: 'nafcom', goal: 'Ship it', cwd: folder, agents: ['claude', 'codex'] }],
+    }));
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    assert.deepEqual(cowork.rooms.map((r) => [r.title, r.messages.length, r.team.map((m) => m.agent).join()]), [['The APP', 1, 'codex'], ['nafcom', 0, 'claude,codex']]);
+    assert.equal(cowork.rooms[1].direction, 'Ship it');
+    assert.deepEqual(cowork.rooms[1].folders, [folder]);
+    cowork.saveRoom();
+    assert.ok(fs.existsSync(path.join(dir, 'cowork.v1-backup.json')));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'cowork.json'), 'utf8')).rooms.length, 2);
+
+    const first = cowork.room;
+    cowork.roomSay('question for room one', ['codex'], 0);
+    const second = cowork.createRoom({ title: 'Second', team: [{ agent: 'claude', role: 'lead' }] });
+    assert.equal(cowork.room, second);
+    cowork.onEvent({ sessionId: 'run-1', kind: 'reply', text: 'answer for room one' });
+    assert.equal(first.messages.at(-1).text, 'answer for room one');
+    assert.equal(second.messages.length, 0);
+    cowork.switchRoom(first.id);
+    assert.equal(cowork.room, first);
+    cowork.deleteRoom(second.id);
+    assert.equal(cowork.rooms.includes(second), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('Room working rules reach new sessions with the intro and existing sessions once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-rules-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-rules-folder-'));
+  const started = [];
+  let failNext = false;
+  const record = (opts) => {
+    if (failNext) { failNext = false; throw new Error('send failed'); }
+    return started.push(opts), `run-${started.length}`;
+  };
+  const bridge = { start: record, stop() {} };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession: (_id, text, opts) => record({ ...opts, text }) });
+    cowork.save = () => {};
+    cowork.updateRoom({ folders: [folder], team: [{ agent: 'claude', role: 'builder', access: 'edit' }] });
+    cowork.roomSay('first', ['claude'], 0);
+    assert.match(started[0].text, /You are Claude[\s\S]*Don't assume facts/);
+    assert.doesNotMatch(started[0].text, /Hub working rules/);
+
+    const room = cowork.room;
+    room.busy = {};
+    room.sessions.claude = 'old-session';
+    delete room.rulesSent;
+    failNext = true;
+    cowork.roomSay('lost', ['claude'], 0);
+    room.busy = {};
+    cowork.roomSay('second', ['claude'], 0);
+    assert.match(started[1].text, /^Hub working rules: Don't assume facts/);
+    room.busy = {};
+    cowork.roomSay('third', ['claude'], 0);
+    assert.doesNotMatch(started[2].text, /Hub working rules/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('Room restarts keep context: notes file, own replies and history without tool noise reach the new session', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-notes-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-notes-folder-'));
+  const started = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop() {} };
+  try {
+    fs.writeFileSync(path.join(folder, 'ROOM_NOTES.md'), 'GPU: RTX 5060 Ti 16 GB');
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession: () => 'run-x' });
+    cowork.save = () => {};
+    cowork.updateRoom({ folders: [folder], team: [{ agent: 'claude', role: 'builder', access: 'edit' }] });
+    const room = cowork.room;
+    room.messages.push({ id: 'a', from: 'you', text: 'my specs are in the notes', ts: 1 });
+    room.messages.push({ id: 'b', from: 'claude', text: 'noted the GPU', ts: 2 });
+    for (let i = 0; i < 80; i++) room.messages.push({ id: 't' + i, from: 'system', text: 'Claude: PowerShell', ts: 3 });
+    cowork.roomSay('continue', ['claude'], 0);
+    const text = started[0].text;
+    assert.match(text, /Room notes[\s\S]*RTX 5060 Ti/);
+    assert.match(text, /Keep lasting facts/);
+    assert.match(text, /my specs are in the notes/);
+    assert.match(text, /\[Claude\]: noted the GPU/);
+    assert.doesNotMatch(text, /PowerShell|\[undefined\]/);
+
+    // A running session gets the notes again only when they change.
+    cowork.onRoomEvent('claude', { kind: 'started', newSessionId: 's1' });
+    room.busy = {};
+    cowork.roomSay('next', ['claude'], 0);
+    assert.equal(started.length, 1);
+    const resumed = [];
+    cowork.continueSession = (_id, t) => (resumed.push(t), 'run-y');
+    room.busy = {};
+    cowork.roomSay('again', ['claude'], 0);
+    assert.doesNotMatch(resumed.at(-1), /Room notes/);
+    fs.writeFileSync(path.join(folder, 'ROOM_NOTES.md'), 'GPU: RTX 5060 Ti 16 GB\nPSU: 750 W');
+    room.busy = {};
+    cowork.roomSay('psu added', ['claude'], 0);
+    assert.match(resumed.at(-1), /^Room notes were updated[\s\S]*PSU: 750 W/);
+    room.busy = {};
+    cowork.roomSay('once more', ['claude'], 0);
+    assert.doesNotMatch(resumed.at(-1), /Room notes/);
+
+    // Changing the folders restarts the session; the replacement keeps notes and history.
+    const folder2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-notes-folder2-'));
+    try {
+      cowork.updateRoom({ folders: [folder, folder2], team: [{ agent: 'claude', role: 'builder', access: 'edit' }] });
+      assert.equal(room.sessions.claude, undefined);
+      room.busy = {};
+      cowork.roomSay('after restart', ['claude'], 0);
+      const restarted = started.at(-1).text;
+      assert.match(restarted, /You are Claude[\s\S]*Room notes[\s\S]*PSU: 750 W/);
+      assert.match(restarted, /my specs are in the notes[\s\S]*after restart/);
+      assert.doesNotMatch(restarted, /PowerShell|\[undefined\]/);
+    } finally {
+      fs.rmSync(folder2, { recursive: true, force: true });
+    }
+
+    // Oversized notes are flagged, not silently cut.
+    fs.writeFileSync(path.join(folder, 'ROOM_NOTES.md'), 'x'.repeat(13000));
+    cowork.onRoomEvent('claude', { kind: 'started', newSessionId: 's2' });
+    room.busy = {};
+    cowork.roomSay('big notes', ['claude'], 0);
+    assert.match(resumed.at(-1), /only the first 12000 are shown/);
+    assert.ok(room.messages.some((m) => m.from === 'system' && /over the 12000/.test(m.text)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('a failed send retries both the missed messages and the updated notes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-retry-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-retry-folder-'));
+  const sent = [];
+  let fail = false;
+  const bridge = { start: () => 'run-1', stop() {} };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession: (_id, t) => { if (fail) throw new Error('send failed'); sent.push(t); return 'run-x'; } });
+    cowork.save = () => {};
+    cowork.updateRoom({ folders: [folder], team: [{ agent: 'claude', role: 'builder', access: 'edit' }] });
+    const room = cowork.room;
+    cowork.roomSay('hello', ['claude'], 0);
+    cowork.onRoomEvent('claude', { kind: 'started', newSessionId: 's1' });
+    room.busy = {};
+    fs.writeFileSync(path.join(folder, 'ROOM_NOTES.md'), 'PSU: 750 W');
+    fail = true;
+    cowork.roomSay('the psu is 750 W', ['claude'], 0);
+    assert.equal(sent.length, 0);
+    fail = false;
+    room.busy = {};
+    cowork.roomSay('next', ['claude'], 0);
+    assert.match(sent[0], /Room notes were updated[\s\S]*PSU: 750 W/);
+    assert.match(sent[0], /the psu is 750 W[\s\S]*send failed[\s\S]*next/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('Build review loop: VERDICT: CHANGES goes back to the Builder, READY or the round limit hands back to the user', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-loop-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-loop-folder-'));
+  const started = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop() {} };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.updateRoom({ folders: [folder], workflow: 'build', buildRounds: 2, team: [{ agent: 'claude', role: 'builder', access: 'edit' }, { agent: 'codex', role: 'reviewer', access: 'read' }] });
+    const room = cowork.room;
+    const review = (text) => {
+      room.busy = {};
+      cowork.nextBuildStep(room); // reviewer's turn
+      assert.match(started.at(-1).text, /VERDICT: READY/);
+      room.messages.push({ id: 'r' + started.length, from: 'codex', text, ts: Date.now() });
+      room.busy = {};
+      cowork.continueBuild('codex', room);
+    };
+    cowork.roomSay('Fix the bug', [], 0);
+    assert.equal(started.at(-1).agent, 'claude');
+    review('One blocker remains.\nVERDICT: CHANGES');
+    assert.equal(started.at(-1).agent, 'claude');
+    assert.match(started.at(-1).text, /Review round 1 of 2/);
+    review('Still broken.\n**VERDICT: CHANGES**');
+    assert.match(started.at(-1).text, /Review round 2 of 2/);
+    const before = started.length;
+    review('Nope.\nVERDICT: CHANGES');
+    assert.equal(started.length, before + 1); // only the reviewer's turn, no third round
+    assert.match(room.messages.at(-1).text, /Stopped after 2 review rounds/);
+    assert.equal(room.buildLoop, null);
+
+    cowork.roomSay('Another fix', [], 0);
+    review('Looks good.\nVERDICT: READY');
+    assert.equal(room.pipeline, null);
+    assert.equal(room.buildLoop, null);
+    assert.equal(started.at(-1).agent, 'codex');
+
+    // A quoted CHANGES earlier in the reply doesn't count; the final line does.
+    cowork.roomSay('Third fix', [], 0);
+    review('You asked whether "VERDICT: CHANGES" still applies. It doesn\'t.\n\nVERDICT: READY');
+    assert.equal(started.at(-1).agent, 'codex');
+    assert.equal(room.pipeline, null);
+
+    // A verdict that isn't the last line doesn't count either.
+    cowork.roomSay('Fourth fix', [], 0);
+    review('VERDICT: CHANGES\nActually, one more thought.');
+    assert.equal(started.at(-1).agent, 'codex');
+
+    // A review turn with no reply must not reuse an older review's CHANGES.
+    room.messages.push({ id: 'old', from: 'codex', text: 'Old review\nVERDICT: CHANGES', ts: Date.now() });
+    cowork.roomSay('Fifth fix', [], 0);
+    room.busy = {};
+    cowork.nextBuildStep(room);
+    cowork.continueBuild('codex', room);
+    assert.equal(started.at(-1).agent, 'codex');
+    assert.equal(room.buildLoop, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('Build review loop runs from the real turn events: reply then closed hands back to the Builder', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-loop-ev-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-loop-ev-folder-'));
+  const started = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop() {} };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    cowork.updateRoom({ folders: [folder], workflow: 'build', team: [{ agent: 'claude', role: 'builder', access: 'edit' }, { agent: 'codex', role: 'reviewer', access: 'read' }] });
+    const turn = (agent, text) => {
+      cowork.onRoomEvent(agent, { kind: 'reply', sessionId: agent + '-s', text });
+      cowork.onRoomEvent(agent, { kind: 'closed', code: 0 });
+      t.mock.timers.tick(1000);
+    };
+    cowork.roomSay('Fix it', [], 0);
+    assert.equal(started.at(-1).agent, 'claude');
+    turn('claude', 'Fixed.');
+    assert.equal(started.at(-1).agent, 'codex');
+    turn('codex', 'Missing a test.\nVERDICT: CHANGES');
+    assert.equal(started.at(-1).agent, 'claude');
+    assert.match(started.at(-1).text, /Review round 1 of 3/);
+    turn('claude', 'Test added.');
+    turn('codex', 'All good.\nVERDICT: READY');
+    assert.equal(started.at(-1).agent, 'codex');
+    assert.equal(cowork.room.buildLoop, null);
+    assert.equal(cowork.room.pipeline, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('Room roles and access: read-only members and Discuss start read-only; Build asks Lead, Builder, Reviewer in turn', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-roles-'));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-roles-folder-'));
+  const started = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop() {} };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    const team = [{ agent: 'codex', role: 'reviewer', access: 'read' }, { agent: 'claude', role: 'builder', access: 'edit' }, { agent: 'ollama', role: 'lead', access: 'read' }];
+    cowork.updateRoom({ folders: [folder], team });
+
+    cowork.roomSay('Free mode question', ['claude', 'codex'], 0);
+    assert.deepEqual(started.map((s) => [s.agent, s.kind]), [['claude', 'work'], ['codex', 'read']]);
+    assert.match(started[0].text, /You are a Builder/);
+    assert.match(started[0].text, /GPT \(Reviewer, read-only\)/);
+
+    started.length = 0;
+    cowork.updateRoom({ workflow: 'discuss' });
+    cowork.roomSay('Talk only', [], 0);
+    assert.deepEqual(started.map((s) => [s.agent, s.kind]), [['codex', 'read'], ['claude', 'read'], ['ollama', 'read']]);
+    assert.match(started[0].text, /Discuss mode/);
+
+    started.length = 0;
+    cowork.updateRoom({ workflow: 'build' });
+    cowork.room.busy = {};
+    cowork.roomSay('Add a login page', [], 12);
+    assert.equal(cowork.room.auto, null);
+    assert.deepEqual(started.map((s) => s.agent), ['ollama']);
+    assert.match(started[0].text, /you are the Lead/);
+    const order = [];
+    for (let i = 1; i <= 3; i++) {
+      order.push(started.at(-1).agent);
+      cowork.nextBuildStep(cowork.room);
+    }
+    assert.deepEqual(order, ['ollama', 'claude', 'codex']);
+    assert.equal(cowork.room.pipeline, null);
+    assert.match(started[1].text, /you are the Builder/);
+
+    assert.throws(() => cowork.updateRoom({ title: 'Renamed', team: [{ agent: 'codex', role: 'reviewer', access: 'read' }] }), /Build needs someone who may edit/);
+    assert.equal(cowork.room.team.length, 3); // a refused setup changes nothing
+    assert.notEqual(cowork.room.title, 'Renamed');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+test('Room Stop halts writing AIs and queued turns but keeps the conversation; Close files a Room away and reopening restores it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-stop-'));
+  const started = [];
+  const stopped = [];
+  const bridge = { start: (opts) => (started.push(opts), `run-${started.length}`), stop: (key) => stopped.push(key) };
+  try {
+    const cowork = new Cowork({ bridge, dataDir: dir, continueSession() {} });
+    cowork.save = () => {};
+    const room = cowork.room;
+    room.sessions.codex = 'codex:kept';
+    cowork.roomSay('Debate this', ['claude', 'ollama'], 8);
+    assert.ok(room.auto);
+
+    cowork.roomStop('ollama');
+    assert.deepEqual(stopped, ['run-2']);
+    assert.equal(room.busy.ollama, false);
+    assert.equal(room.busy.claude, true);
+    assert.deepEqual(room.auto.agents, ['claude']);
+    assert.match(room.messages.at(-1).text, /Stopped Ollama/);
+
+    cowork.roomStop();
+    assert.deepEqual(stopped, ['run-2', 'run-1']);
+    assert.equal(room.busy.claude, false);
+    assert.equal(room.auto, null);
+    assert.equal(room.messages[0].text, 'Debate this'); // conversation kept
+    assert.equal(room.sessions.codex, 'codex:kept'); // sessions kept
+    cowork.onEvent({ sessionId: 'run-1', kind: 'reply', text: 'late words' }); // a stopped run can't write any more
+    assert.notEqual(room.messages.at(-1).text, 'late words');
+
+    const other = cowork.createRoom({ title: 'Other' });
+    cowork.closeRoom(other.id);
+    assert.equal(other.closed, true);
+    assert.equal(cowork.room, room);
+    assert.equal(cowork.state().rooms.find((r) => r.id === other.id).closed, true);
+    cowork.switchRoom(other.id);
+    assert.equal(other.closed, false);
+    assert.equal(cowork.room, other);
+
+    cowork.closeRoom(room.id);
+    cowork.closeRoom(other.id); // closing the last open Room leaves a fresh one to work in
+    assert.equal(cowork.room.closed, undefined);
+    assert.equal(cowork.rooms.length, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('the AI command feed reads shell commands and their output from Claude and Codex', () => {
+  const bridge = new Bridge();
+  const events = [];
+  const emit = (ev) => events.push(ev);
+  const commands = new Set();
+  const line = (o) => JSON.stringify(o);
+  bridge.claudeLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'npm test' } }, { type: 'tool_use', id: 'tu2', name: 'Read', input: { file_path: 'a.js' } }] } }), emit, () => {}, commands);
+  bridge.claudeLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'file text' }, { type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: '1 failing' }], is_error: true }] } }), emit, () => {}, commands);
+  assert.deepEqual(events.filter((e) => e.kind.startsWith('command')), [
+    { kind: 'command', callId: 'tu1', command: 'npm test' },
+    { kind: 'command-output', callId: 'tu1', output: '1 failing', exitCode: 1 },
+  ]);
+
+  events.length = 0;
+  bridge.codexLine(line({ type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'git status' } }), emit, () => {});
+  bridge.codexLine(line({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'git status', aggregated_output: 'clean', exit_code: 0 } }), emit, () => {});
+  assert.deepEqual(events.filter((e) => e.kind.startsWith('command')), [
+    { kind: 'command', callId: 'c1', command: 'git status' },
+    { kind: 'command-output', callId: 'c1', command: 'git status', output: 'clean', exitCode: 0 },
+  ]);
+});
+
+test('terminals: one shell per create, output goes to its window, and a closed window takes its shells with it', () => {
+  const { Terminals } = require('./core/terminals');
+  const spawned = [];
+  const fakePty = {
+    spawn(file, args, opts) {
+      const p = { file, opts, written: '', killed: false, onDataFn: null, onExitFn: null };
+      p.onData = (fn) => (p.onDataFn = fn);
+      p.onExit = (fn) => (p.onExitFn = fn);
+      p.write = (d) => (p.written += d);
+      p.resize = (c, r) => (p.size = [c, r]);
+      p.kill = () => (p.killed = true);
+      spawned.push(p);
+      return p;
+    },
+  };
+  const terminals = new Terminals({ loadPty: () => fakePty });
+  const data = [];
+  terminals.on('data', (d) => data.push(d));
+  const a = terminals.create({ owner: 1, cwd: __dirname, cols: 90, rows: 20 });
+  const b = terminals.create({ owner: 2, cwd: path.join(__dirname, 'does-not-exist') });
+  assert.equal(spawned[0].opts.cwd, __dirname);
+  assert.equal(spawned[1].opts.cwd, os.homedir()); // a missing folder falls back to home
+  terminals.write(a.id, 'dir\r');
+  assert.equal(spawned[0].written, 'dir\r');
+  spawned[0].onDataFn('hello');
+  assert.deepEqual(data, [{ id: a.id, owner: 1, data: 'hello' }]);
+  assert.equal(terminals.list(1)[0].buffer, 'hello');
+  terminals.resize(a.id, 120, 30);
+  assert.deepEqual(spawned[0].size, [120, 30]);
+  terminals.killOwner(1);
+  assert.equal(spawned[0].killed, true);
+  assert.equal(spawned[1].killed, false);
+  assert.deepEqual(terminals.list(2).map((t) => t.id), [b.id]);
+  terminals.killAll();
+  assert.equal(spawned[1].killed, true);
 });

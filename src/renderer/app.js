@@ -1183,7 +1183,7 @@ $('chatClose').addEventListener('click', () => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  for (const id of ['settings', 'summon', 'diff']) if (!$(id).hidden) return ($(id).hidden = true);
+  for (const id of ['roomSetup', 'settings', 'summon', 'diff']) if (!$(id).hidden) return ($(id).hidden = true);
   if (!$('scrim').hidden) closeSheets();
 });
 

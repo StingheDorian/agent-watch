@@ -9,6 +9,8 @@
 //   chat — no access to anything: Claude gets no tools and no MCP servers,
 //          Codex runs in a read-only sandbox in an empty folder.
 //   work — a real agent scoped to the folder or folders you explicitly pick.
+//   read — like work, but it may only read: Claude in plan mode, Codex in a
+//          read-only sandbox, Ollama without its write tool.
 
 const fs = require('fs');
 const os = require('os');
@@ -27,6 +29,12 @@ const OLLAMA_VRAM_RESERVE_GB = 1.5; // KV cache and compute buffers
 const PROJECT_SCRIPT = /^(test|check|lint|typecheck|build)(:[A-Za-z0-9:_-]+)?$/i;
 
 const SAFE_MODES = new Set(['auto', 'acceptEdits', 'manual', 'plan', 'dontAsk']);
+
+const CLAUDE_READ_ONLY = [
+  '--permission-mode', 'plan',
+  '--append-system-prompt',
+  'You are read-only here: you may read and search the granted folders, but never edit or create files or run commands that change anything. Describe changes for others to make.',
+];
 
 // Claude "just chat": no built-in tools, no MCP servers, and a note so it
 // answers plainly instead of trying to call tools it doesn't have.
@@ -121,7 +129,7 @@ class Bridge extends EventEmitter {
   setOllamaConversationConfig(sessionId, conv, config) {
     const folders = (config.folders || []).map((folder, index) => ({ name: `${index + 1}. ${path.basename(folder)}`, path: fs.realpathSync(folder) }));
     const key = `${sessionId}:${conv || 'direct'}`;
-    this.ollamaConfigs.set(key, { cwd: folders[0]?.path || null, folders, allowWeb: !!config.allowWeb, allowScripts: !!config.allowScripts, allowBrowser: !!config.allowBrowser, model: config.model || 'auto' });
+    this.ollamaConfigs.set(key, { cwd: folders[0]?.path || null, folders, allowWeb: !!config.allowWeb, allowScripts: !!config.allowScripts && !config.readOnly, allowBrowser: !!config.allowBrowser, readOnly: !!config.readOnly, model: config.model || 'auto' });
   }
 
   hubFile() {
@@ -160,7 +168,8 @@ class Bridge extends EventEmitter {
       // Workspace folders are explicit grants; plain Room/chat sessions stay
       // tool-free unless the user has added folders to Room.
       const key = `pending:${Date.now()}:${++this.seq}`;
-      const work = kind === 'work';
+      const work = kind === 'work' || kind === 'read';
+      const readOnly = kind === 'read';
       if (work && (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) throw new Error('Choose an existing folder to grant Ollama workspace access.');
       const workFolders = work ? [...new Set([cwd, ...addDirs].map((folder) => {
         if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('A selected work folder is no longer available.');
@@ -168,7 +177,7 @@ class Bridge extends EventEmitter {
       }))] : [];
       const sessionId = `ollama:${Date.now()}:${this.seq}`;
       const convKey = `${sessionId}:${conv || 'direct'}`;
-      const config = { cwd: workFolders[0] || null, folders: workFolders.map((folder, index) => ({ name: `${index + 1}. ${path.basename(folder)}`, path: folder })), allowWeb: work && !!allowWeb, allowScripts: work && !!allowScripts, allowBrowser: !!allowBrowser, model: model || 'auto' };
+      const config = { cwd: workFolders[0] || null, folders: workFolders.map((folder, index) => ({ name: `${index + 1}. ${path.basename(folder)}`, path: folder })), allowWeb: work && !!allowWeb, allowScripts: work && !readOnly && !!allowScripts, allowBrowser: !!allowBrowser, readOnly, model: model || 'auto' };
       this.ollamaConfigs.set(convKey, config);
       this.ollamaBusy.add(convKey); // reserved now, so a follow-up can't slip in first
       const pending = { cancelled: false };
@@ -185,7 +194,8 @@ class Bridge extends EventEmitter {
     if (!this.canTalk(agent)) throw new Error(agent === 'codex' ? 'The ChatGPT/Codex app’s codex tool was not found.' : 'Claude Code CLI not found.');
     text = String(text || '').trim();
     if (!text) throw new Error('Type something to start with.');
-    const chat = kind !== 'work';
+    const chat = kind !== 'work' && kind !== 'read';
+    const readOnly = kind === 'read';
     if (!chat && (!cwd || !fs.existsSync(cwd))) throw new Error('Pick an existing folder for the agent to work in.');
     const workFolders = chat ? [] : [...new Set([cwd, ...addDirs].map((folder) => {
       if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('A selected work folder is no longer available.');
@@ -203,15 +213,16 @@ class Bridge extends EventEmitter {
         const promptAt = locked.indexOf('--append-system-prompt') + 1;
         locked[promptAt] = 'This is a plain conversation started from the Agent Watch Room. You have no file or shell tools. You may search/read public webpages and interact in the isolated Agent Watch browser. Ask the user before entering any email, password, verification code, or personal data; downloads always require approval.';
         args.push(...locked);
-      } else args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : ['--permission-mode', 'auto']));
+      } else args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : readOnly ? CLAUDE_READ_ONLY : ['--permission-mode', 'auto']));
       for (const folder of workFolders.slice(1)) args.push('--add-dir', folder);
     } else {
       exe = this.codexExe;
-      const lockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write', ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
+      const lockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', readOnly ? 'read-only' : 'workspace-write', ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
       args = ['exec', '--json', '--skip-git-repo-check', ...lockdown, '-C', dir, '-'];
     }
     if (allowBrowser) this.addBrowserMcp(agent, args);
-    this.spawnRun({ key: pendingId, agent, exe, args, cwd: dir, text, onId: (raw) => this.remember(`${agent}:${raw}`, chat ? 'chat' : 'work', workFolders, allowBrowser), starting: true, kind: chat ? 'chat' : 'work' });
+    const remembered = chat ? 'chat' : readOnly ? 'read' : 'work';
+    this.spawnRun({ key: pendingId, agent, exe, args, cwd: dir, text, onId: (raw) => this.remember(`${agent}:${raw}`, remembered, workFolders, allowBrowser), starting: true, kind: remembered });
     return pendingId;
   }
 
@@ -233,26 +244,29 @@ class Bridge extends EventEmitter {
       const session = this.hub[`codex:${threadId}`] || {};
       const kind = session.kind;
       const chat = kind === 'chat';
+      const sandbox = kind === 'read' ? 'read-only' : 'workspace-write';
       const allowBrowser = !!session.browserEnabled;
       const workFolders = chat ? [] : session.workFolders || (cwd && fs.existsSync(cwd) ? [cwd] : []);
       const dir = chat ? this.chatDir() : workFolders[0] && fs.existsSync(workFolders[0]) ? workFolders[0] : cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-      const codexLockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', 'workspace-write', ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
+      const codexLockdown = chat && allowBrowser ? CODEX_CHAT_LOCKDOWN.filter((value, index, values) => !(value === '-c' && values[index + 1] === 'mcp_servers={}') && !(value === 'mcp_servers={}' && values[index - 1] === '-c')) : chat ? CODEX_CHAT_LOCKDOWN : ['-s', sandbox, ...workFolders.slice(1).flatMap((folder) => ['--add-dir', folder])];
       const args = ['exec', '--json', '--skip-git-repo-check', ...codexLockdown, '-C', dir, 'resume', threadId, '-'];
       if (allowBrowser) this.addBrowserMcp('codex', args);
-      return this.spawnRun({ key: sessionId, agent, exe: this.codexExe, args, cwd: dir, text, mode: chat ? 'chat' : 'workspace-write' });
+      return this.spawnRun({ key: sessionId, agent, exe: this.codexExe, args, cwd: dir, text, mode: chat ? 'chat' : sandbox });
     }
 
     const id = String(sessionId).replace(/^claude:/, '');
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Unknown session id.');
     const session = this.hub[`claude:${id}`] || {};
     const chat = session.kind === 'chat';
+    const readOnly = session.kind === 'read';
     const allowBrowser = !!session.browserEnabled;
-    // Never escalate to bypassPermissions from a side channel.
-    const permissionMode = chat ? 'plan' : SAFE_MODES.has(mode) ? mode : 'auto';
+    // Never escalate to bypassPermissions from a side channel, and never let a
+    // read-only Room member start writing.
+    const permissionMode = chat || readOnly ? 'plan' : SAFE_MODES.has(mode) ? mode : 'auto';
     if (live && live.kind === 'background') return this.sendBackground({ sessionId, id, cwd, text, permissionMode, live });
 
     const args = ['-p', '--resume', id, '--output-format', 'stream-json', '--verbose'];
-    args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : ['--permission-mode', permissionMode]));
+    args.push(...(chat ? CLAUDE_CHAT_LOCKDOWN : readOnly ? CLAUDE_READ_ONLY : ['--permission-mode', permissionMode]));
     const workFolders = chat ? [] : session.workFolders || [];
     for (const folder of workFolders.slice(1)) args.push('--add-dir', folder);
     if (allowBrowser) this.addBrowserMcp('claude', args);
@@ -292,7 +306,8 @@ class Bridge extends EventEmitter {
       if (starting) emit({ kind: 'started', raw, threadKind: kind });
       else if (agent === 'claude' && requestedId && raw !== requestedId) emit({ kind: 'forked', raw });
     };
-    const handle = agent === 'codex' ? (l) => this.codexLine(l, emit, gotId) : (l) => this.claudeLine(l, emit, gotId);
+    const commands = new Set(); // Claude shell calls still waiting for their output
+    const handle = agent === 'codex' ? (l) => this.codexLine(l, emit, gotId) : (l) => this.claudeLine(l, emit, gotId, commands);
 
     let buf = '';
     child.stdout.on('data', (chunk) => {
@@ -311,14 +326,28 @@ class Bridge extends EventEmitter {
     });
   }
 
-  claudeLine(line, emit, gotId) {
+  // Shell commands an AI runs, and their output, for the terminal feed:
+  // { kind: 'command', callId, command } then { kind: 'command-output', callId, output, exitCode }.
+  claudeLine(line, emit, gotId, commands = new Set()) {
     const d = parse(line);
     if (!d) return;
     if (d.type === 'system' && d.subtype === 'init') gotId(d.session_id);
     else if (d.type === 'assistant') {
       for (const part of (d.message && d.message.content) || []) {
         if (part.type === 'text' && part.text.trim()) emit({ kind: 'reply', text: part.text });
-        else if (part.type === 'tool_use') emit({ kind: 'tool', text: part.name });
+        else if (part.type === 'tool_use') {
+          emit({ kind: 'tool', text: part.name });
+          if (/^(Bash|PowerShell)$/.test(part.name) && part.input && part.input.command) {
+            commands.add(part.id);
+            emit({ kind: 'command', callId: part.id, command: String(part.input.command) });
+          }
+        }
+      }
+    } else if (d.type === 'user') {
+      for (const part of (d.message && Array.isArray(d.message.content) && d.message.content) || []) {
+        if (part.type !== 'tool_result' || !commands.delete(part.tool_use_id)) continue;
+        const output = typeof part.content === 'string' ? part.content : (part.content || []).map((c) => c.text || '').join('');
+        emit({ kind: 'command-output', callId: part.tool_use_id, output: output.slice(-20000), exitCode: part.is_error ? 1 : 0 });
       }
     } else if (d.type === 'result') {
       emit({ kind: 'done', ok: d.subtype === 'success', ms: d.duration_ms });
@@ -329,7 +358,11 @@ class Bridge extends EventEmitter {
     const d = parse(line);
     if (!d) return;
     if (d.type === 'thread.started') gotId(d.thread_id);
-    else if (d.type === 'item.completed' && d.item) {
+    else if (d.type === 'item.started' && d.item && d.item.type === 'command_execution') emit({ kind: 'command', callId: d.item.id, command: String(d.item.command || '') });
+    else if (d.type === 'item.completed' && d.item && d.item.type === 'command_execution') {
+      emit({ kind: 'tool', text: d.item.type });
+      emit({ kind: 'command-output', callId: d.item.id, command: String(d.item.command || ''), output: String(d.item.aggregated_output || '').slice(-20000), exitCode: d.item.exit_code ?? null });
+    } else if (d.type === 'item.completed' && d.item) {
       if (d.item.type === 'agent_message' && d.item.text) emit({ kind: 'reply', text: d.item.text });
       // "error" items are startup notices (e.g. a disabled feature), not actions.
       else if (d.item.type !== 'reasoning' && d.item.type !== 'error') emit({ kind: 'tool', text: d.item.type });
@@ -436,7 +469,7 @@ class Bridge extends EventEmitter {
     if (config.cwd) tools.push(
       { type: 'function', function: { name: 'list_files', description: 'List files and folders inside one of the explicitly granted workspace folders.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative folder path; use . for the root.' } }, ['path']) } },
       { type: 'function', function: { name: 'read_file', description: 'Read a UTF-8 text file inside one of the explicitly granted workspace folders.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative file path.' } }, ['path']) } },
-      { type: 'function', function: { name: 'write_file', description: 'Create or replace a UTF-8 text file only inside an explicitly granted workspace folder.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative file path. Parent folder must already exist.' }, content: { type: 'string', description: 'Complete new file contents.' } }, ['path', 'content']) } },
+      ...(config.readOnly ? [] : [{ type: 'function', function: { name: 'write_file', description: 'Create or replace a UTF-8 text file only inside an explicitly granted workspace folder.', parameters: schema({ path: { type: 'string', description: 'Workspace-relative file path. Parent folder must already exist.' }, content: { type: 'string', description: 'Complete new file contents.' } }, ['path', 'content']) } }]),
       { type: 'function', function: { name: 'search_files', description: 'Search files only inside an explicitly granted workspace folder for a literal text query.', parameters: schema({ query: { type: 'string', description: 'Text to search for.' }, path: { type: 'string', description: 'Workspace-relative folder to search; use . for the root.' } }, ['query', 'path']) } }
     );
     if (config.allowScripts && config.cwd) {
@@ -540,6 +573,7 @@ class Bridge extends EventEmitter {
       return text.slice(0, 24000) || '(empty file)';
     }
     if (name === 'write_file') {
+      if (config.readOnly) throw new Error('You are read-only in this Room; describe the change instead.');
       const content = String(args.content ?? '');
       if (Buffer.byteLength(content, 'utf8') > 1024 * 1024) throw new Error('Writes are limited to 1 MB per file.');
       const file = this.workspaceWritePath(root, args.path);
@@ -617,7 +651,17 @@ class Bridge extends EventEmitter {
     if (handle.cancelled) throw new Error('Ollama request stopped.');
     if (!approved) return `User declined to run npm run ${script}. Do not ask again unless they explicitly request it.`;
     this.emit('event', { sessionId, agent: 'ollama', kind: 'tool', text: `Running npm run ${script}` });
-    return this.runProjectScript(root, script);
+    const callId = `npm:${Date.now()}`;
+    this.emit('event', { sessionId, agent: 'ollama', kind: 'command', callId, command: `npm run ${script}`, cwd: root });
+    try {
+      const result = await this.runProjectScript(root, script);
+      const exit = /\nExit code: (\S+)\n/.exec(result);
+      this.emit('event', { sessionId, agent: 'ollama', kind: 'command-output', callId, output: result.split('\n').slice(2).join('\n'), exitCode: exit ? Number(exit[1]) : null });
+      return result;
+    } catch (err) {
+      this.emit('event', { sessionId, agent: 'ollama', kind: 'command-output', callId, output: err.message, exitCode: 1 });
+      throw err;
+    }
   }
 
   runProjectScript(root, script) {

@@ -1,10 +1,11 @@
-const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, nativeImage, dialog, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, nativeImage, dialog, shell, webContents } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { Monitor, ADAPTERS } = require('./core/monitor');
 const setup = require('./core/setup');
 const { buildRecap } = require('./core/recap');
+const { Terminals } = require('./core/terminals');
 const { Bridge } = require('./core/bridge');
 const { Live } = require('./core/live');
 const { Launcher } = require('./core/launcher');
@@ -35,6 +36,10 @@ let launcher = null;
 let cowork = null;
 const resources = new Resources();
 const browserControl = new BrowserControl();
+const terminals = new Terminals();
+// Shell commands the hub's AIs ran, newest last, for the terminal panel's feed.
+const commandFeed = [];
+const COMMAND_FEED_MAX = 300;
 // Hub run key (a pending id or a session id) -> the session it became.
 const forks = new Map();
 let settings = null;
@@ -436,6 +441,7 @@ function registerIpc() {
     return monitor.allSessions().find((s) => (agent === 'codex' ? s.threadId === raw : agent === 'ollama' ? s.id === raw : s.id === 'claude:' + raw));
   };
   bridge.on('event', async (ev) => {
+    if (ev.kind === 'command' || ev.kind === 'command-output') return feedCommand(ev);
     monitor.ollamaEvent(ev);
     if (ev.kind === 'started' || ev.kind === 'forked') {
       let s = null;
@@ -482,6 +488,56 @@ function registerIpc() {
     return popout(opts);
   });
   ipcMain.handle('open:file', (_e, target) => target && shell.openPath(target));
+}
+
+// ---- terminal panel ----
+// Real shells live here (the window is sandboxed); output goes back only to
+// the window that opened the shell, and its shells close with it.
+function registerTerminalIpc() {
+  const toOwner = (owner, channel, payload) => {
+    const wc = webContents.fromId(owner);
+    if (wc && !wc.isDestroyed()) wc.send(channel, payload);
+  };
+  terminals.on('data', ({ id, owner, data }) => toOwner(owner, 'term:data', { id, data }));
+  terminals.on('exit', ({ id, owner, exitCode }) => toOwner(owner, 'term:exit', { id, exitCode }));
+  const watched = new Set();
+  ipcMain.handle('term:create', (e, opts = {}) => {
+    const owner = e.sender.id;
+    if (!watched.has(owner)) {
+      watched.add(owner);
+      e.sender.once('destroyed', () => {
+        watched.delete(owner);
+        terminals.killOwner(owner);
+      });
+    }
+    return terminals.create({ owner, cwd: opts.cwd, cols: opts.cols, rows: opts.rows });
+  });
+  ipcMain.on('term:write', (_e, id, data) => terminals.write(id, data));
+  ipcMain.on('term:resize', (_e, id, cols, rows) => terminals.resize(id, cols, rows));
+  ipcMain.handle('term:kill', (_e, id) => terminals.kill(id));
+  ipcMain.handle('term:list', (e) => terminals.list(e.sender.id));
+  ipcMain.handle('term:feed', () => commandFeed);
+}
+
+// A command an AI ran, tagged with the Room or board task it belongs to.
+function feedCommand(ev) {
+  const route = cowork && cowork.routes.get(ev.sessionId);
+  const item = {
+    sessionId: ev.sessionId,
+    agent: ev.agent,
+    kind: ev.kind,
+    callId: ev.callId,
+    command: ev.command || '',
+    output: ev.output || '',
+    exitCode: ev.exitCode ?? null,
+    cwd: ev.cwd || '',
+    roomId: route && route.type === 'room' ? route.roomId || cowork.room.id : null,
+    taskId: route && route.type === 'task' ? route.taskId : null,
+    ts: Date.now(),
+  };
+  commandFeed.push(item);
+  if (commandFeed.length > COMMAND_FEED_MAX) commandFeed.splice(0, commandFeed.length - COMMAND_FEED_MAX);
+  send('term:feed', item);
 }
 
 function todayRecap(now = Date.now()) {
@@ -625,6 +681,12 @@ function registerCoworkIpc() {
   ipcMain.handle('cowork:undo', (_e, id) => cowork.undoTask(id));
   ipcMain.handle('cowork:delete', (_e, id) => cowork.deleteTask(id));
   ipcMain.handle('room:update', (_e, patch) => cowork.updateRoom(patch));
+  registerTerminalIpc();
+  ipcMain.handle('room:create', (_e, setup) => cowork.createRoom(setup));
+  ipcMain.handle('room:switch', (_e, id) => cowork.switchRoom(id));
+  ipcMain.handle('room:delete', (_e, id) => cowork.deleteRoom(id));
+  ipcMain.handle('room:close', (_e, id) => cowork.closeRoom(id));
+  ipcMain.handle('room:stop', (_e, agent) => cowork.roomStop(agent || null));
   ipcMain.handle('room:models', () => bridge.ollamaModels());
   ipcMain.handle('room:save', () => cowork.saveRoom());
   ipcMain.handle('room:browser-open', () => cowork.openRoomBrowser());
@@ -712,6 +774,7 @@ async function workspaceDiff(folder, file) {
 
 app.on('before-quit', () => {
   quitting = true;
+  terminals.killAll();
   browserControl.close();
   if (cowork) {
     try { cowork.flushSave(); } catch {}

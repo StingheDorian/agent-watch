@@ -14,7 +14,8 @@ at the right moment, without noise.
 
 ## 3. One concept: Missions
 - [x] Start the merge: a named mission owns a goal, folder and selected AIs; mission tasks stay linked to it, and the team can discuss that goal in Room.
-- [ ] Merge Board tasks, Workspaces and Room into a Mission: goal + folder + chosen AIs, each working, discussing or reviewing.
+- [x] Several Rooms, each a mission: its own team (a role and edit or read-only access per AI), workflow (Free, Discuss, Build) and folders; old Missions became Rooms.
+- [ ] Board tasks live inside their Room.
 
 ## 4. Show what got done
 - [x] End-of-day recap: agents, files changed, tokens, one line per task with its diff; grouped by project, with Copy for a stand-up note.

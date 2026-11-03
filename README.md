@@ -19,7 +19,15 @@ It reads these files to show what's happening. The only thing it ever sends is a
 - **work in a folder:** a real agent in the folder you pick. Claude uses auto permission mode; GPT can edit files inside that folder only.
 - **Ollama:** runs your installed local model through the Ollama service at `127.0.0.1:11434`. It has no file access unless you explicitly add work folders in the Room settings; then its bounded file tools work only inside those folders. Ollama is also available as a chat task-board participant.
 
-**Room:** keep one conversation, rename it, and update its shared direction as the discussion develops. Room agents appear together inside a labeled membrane in the Colony. The conversation autosaves locally and **Save** immediately flushes the Room and transcript to disk. Add up to eight work folders directly from the Room header to grant selected agents access only to those folders; changing the grant restarts their Room sessions with the updated scope. Claude and GPT work sessions can use their CLI terminal tools in granted folders. Ollama can request to run conventional npm test/check/lint/typecheck/build scripts when **Allow Ollama to run project scripts** is enabled, but every run pauses for an **Approve once** or **Deny** decision in the Room. Scripts execute project code, so approve only commands and folders you trust. **Allow agents to use the isolated browser** gives selected Room agents a separate, temporary browser for public HTTPS search, reading and interaction. Email, codes, credentials and detected personal information require your approval before typing, and every download requires approval and a save location. It has no saved sign-ins and blocks private/local addresses. Choose **∞** beside the discussion turn limit to let agents continue until you press **stop**. The former separate Missions panel has been folded into Room; older saved mission data is retained.
+**Rooms:** each Room is one mission with its own conversation, team, folders and shared direction; each open Room is a tab at the top (double-click a tab for its setup), **＋** starts a new one, and **Setup** changes the current one. In Setup you choose:
+- **Team:** which AIs take part, a role for each (Lead, Researcher, Builder, Reviewer or Member), and whether it **may edit** the work folders or is **read-only** (Claude in plan mode, GPT in a read-only sandbox, Ollama without its write tool).
+- **Workflow:** *Free* (you pick who answers; autopilot can relay), *Discuss* (the whole team talks; nobody changes files) or *Build* (one pass per message: Lead, Researcher, Builder, Reviewer in turn, each seeing the replies before theirs).
+
+Changing the team, roles, access or workflow restarts the Room’s agents with the new setup on your next message; a fresh agent starts from the last 30 messages. Older single-Room data is migrated automatically (the old file is kept as `cowork.v1-backup.json`), and old Missions become Rooms.
+
+**Stopping and closing:** **Stop** (next to Send, shown while anything is running) halts every AI that is writing plus any queued relay or Build turns; the conversation and each AI’s session stay, so your next message carries on. The **stop** link on a “writing…” line stops just that AI. A tab’s **✕** (or a middle-click, or **Setup → Close room**) closes a Room: its AIs stop and it moves to the **Closed** menu at the end of the tabs, where choosing it reopens it with its conversation intact. **Delete room** removes it and its conversation for good.
+
+Inside a Room: Room agents appear together inside a labeled membrane in the Colony. The conversation autosaves locally and **Save** immediately flushes the Room and transcript to disk. Add up to eight work folders in **Setup** to grant the team access only to those folders; changing the grant restarts their Room sessions with the updated scope. Claude and GPT work sessions can use their CLI terminal tools in granted folders. Ollama can request to run conventional npm test/check/lint/typecheck/build scripts when **Allow Ollama to run project scripts** is enabled, but every run pauses for an **Approve once** or **Deny** decision in the Room. Scripts execute project code, so approve only commands and folders you trust. **Allow agents to use the isolated browser** gives selected Room agents a separate, temporary browser for public HTTPS search, reading and interaction. Email, codes, credentials and detected personal information require your approval before typing, and every download requires approval and a save location. It has no saved sign-ins and blocks private/local addresses. Choose **∞** beside the discussion turn limit to let agents continue until you press **stop**.
 
 Both use your existing plans through the official CLIs: `claude` for Claude, and the `codex` tool bundled with the ChatGPT/Codex app for GPT. The conversation appears in the colony like any other agent, and replies stream into its **Transmit** box.
 
@@ -30,6 +38,14 @@ Both use your existing plans through the official CLIs: `claude` for Claude, and
 - Normal chats inside the ChatGPT or Claude **app windows** can't be reached; they live on those companies' servers.
 
 The pin button in the title bar keeps the window on top of other windows, like an overlay.
+
+## Terminal
+
+The **>_** button in the title bar (or <kbd>Ctrl</kbd>+<kbd>`</kbd>) opens a panel at the bottom, in the hub and in the Room window:
+- **AI commands:** every shell command the hub’s AIs run (Claude’s Bash, GPT’s commands, the npm scripts you approve for Ollama), with its output and exit code, live. In the Room window it shows this Room’s AIs by default; switch to *All AIs* for everything. A dot on **>_** means new commands arrived while the feed was out of view.
+- **＋** opens a real PowerShell (PowerShell 7 when installed) in the Room’s first work folder, or in the hub in your most recent project. Open several; each is a tab. <kbd>Ctrl</kbd>+<kbd>C</kbd> copies when text is selected, <kbd>Ctrl</kbd>+<kbd>V</kbd> pastes. Drag the panel’s top edge to resize. A window’s shells close with it.
+
+The feed only covers conversations the hub runs (Rooms, board tasks, hub chats); sessions you run in your own terminal or VS Code show up in the colony as before.
 
 ## Install on Windows
 
