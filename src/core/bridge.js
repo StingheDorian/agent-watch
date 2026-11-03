@@ -20,6 +20,7 @@ const { EventEmitter } = require('events');
 const http = require('http');
 const https = require('https');
 const dns = require('dns').promises;
+const { IS_WIN, configDir, findExecutable } = require('./platform');
 const net = require('net');
 const { randomUUID } = require('crypto');
 
@@ -57,7 +58,10 @@ const CODEX_CHAT_LOCKDOWN = [
 ];
 
 function findClaude() {
-  const appdata = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  if (!IS_WIN) {
+    return findExecutable([path.join(os.homedir(), '.local', 'bin', 'claude'), path.join(os.homedir(), '.claude', 'local', 'claude')], 'claude');
+  }
+  const appdata = configDir();
   const candidates = [
     path.join(appdata, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
     path.join(os.homedir(), '.local', 'bin', 'claude.exe'),
@@ -69,6 +73,7 @@ function findClaude() {
 // The ChatGPT/Codex desktop app ships its own codex.exe in a versioned folder;
 // pick the most recently updated one.
 function findCodex() {
+  if (!IS_WIN) return findExecutable([path.join(os.homedir(), '.local', 'bin', 'codex')], 'codex');
   const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const binRoot = path.join(local, 'OpenAI', 'Codex', 'bin');
   let best = null;
@@ -683,7 +688,8 @@ class Bridge extends EventEmitter {
         if (output.length > 64_000) output = output.slice(-64_000);
       };
       try {
-        child = spawn(command, commandArgs, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        // Own process group off Windows, so a timeout can stop npm and everything it started.
+        child = spawn(command, commandArgs, { cwd: root, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (err) {
         return finish(new Error(`Could not start npm: ${err.message}`));
       }
@@ -693,7 +699,13 @@ class Bridge extends EventEmitter {
       child.on('close', (code, signal) => finish(null, `npm run ${script}\nExit code: ${code == null ? signal || 'unknown' : code}\n${output || '(no output)'}`));
       timer = setTimeout(() => {
         if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        else child.kill('SIGKILL');
+        else if (child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            child.kill('SIGKILL');
+          }
+        }
         finish(new Error(`npm run ${script} exceeded the 120 second limit.`));
       }, 120_000);
     });

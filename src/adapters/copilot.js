@@ -1,13 +1,14 @@
 // GitHub Copilot Chat in VS Code:
 //   %APPDATA%/Code/User/workspaceStorage/<hash>/chatSessions/<id>.jsonl
+//   (~/.config/Code/... on Linux)
 // The file is an operation log: kind 0 = initial state, 1 = set value at key
 // path, 2 = append to array at key path.
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const { configDir } = require('../core/platform');
 
-const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+const APPDATA = configDir(); // %APPDATA% on Windows, ~/.config on Linux
 const EDITIONS = ['Code', 'Code - Insiders'];
 
 module.exports = {

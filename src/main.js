@@ -87,12 +87,32 @@ function saveSettings() {
   fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2));
 }
 
+// "Start when I sign in" (the setting keeps its original name, startWithWindows).
+// Windows uses the login items API; Linux desktops read ~/.config/autostart.
+function applyStartAtLogin() {
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({ openAtLogin: settings.startWithWindows, path: app.getPath('exe') });
+    return;
+  }
+  if (process.platform !== 'linux') return;
+  const file = path.join(process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'), 'autostart', 'agent-watch.desktop');
+  try {
+    if (!settings.startWithWindows) return fs.rmSync(file, { force: true });
+    // An AppImage runs from a temporary mount, so start the AppImage file itself.
+    const exe = process.env.APPIMAGE || app.getPath('exe');
+    const quote = (a) => `"${String(a).replace(/["`$\\]/g, '\\$&')}"`;
+    const exec = app.isPackaged ? quote(exe) : `${quote(exe)} ${quote(app.getAppPath())}`;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=Agent Watch\nExec=${exec}\nX-GNOME-Autostart-enabled=true\n`);
+  } catch (err) {
+    console.error('Could not update autostart entry:', err.message);
+  }
+}
+
 function start() {
   app.setAppUserModelId('AgentWatch'); // required for Windows toast notifications
   settings = loadSettings();
-  if (process.platform === 'win32') {
-    app.setLoginItemSettings({ openAtLogin: settings.startWithWindows, path: app.getPath('exe') });
-  }
+  applyStartAtLogin();
   bridge.setDataDir(app.getPath('userData'));
   bridge.setBrowserIntegration({
     configForAgent: (agent) => browserControl.config(agent),
@@ -371,9 +391,7 @@ function registerIpc() {
       agents: { ...settings.agents, ...(next.agents || {}) },
       notify: { ...settings.notify, ...(next.notify || {}) },
     };
-    if (Object.prototype.hasOwnProperty.call(next, 'startWithWindows') && process.platform === 'win32') {
-      app.setLoginItemSettings({ openAtLogin: settings.startWithWindows, path: app.getPath('exe') });
-    }
+    if (Object.prototype.hasOwnProperty.call(next, 'startWithWindows')) applyStartAtLogin();
     saveSettings();
     monitor.applySettings(settings);
     monitor.discover();
@@ -548,9 +566,16 @@ function openInVSCode(target, line) {
   if (!target || !fs.existsSync(target)) return false;
   const args = line ? ['-g', `${target}:${line}`] : fs.statSync(target).isDirectory() ? [target] : ['-g', target];
   try {
-    // `code` is a .cmd shim on Windows, so it has to go through the shell.
-    const quoted = args.map((a) => `"${a.replace(/"/g, '')}"`);
-    spawn('code', quoted, { shell: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    // `code` is a .cmd shim on Windows, so it has to go through the shell there.
+    // Elsewhere it's a real executable and folder names never reach a shell.
+    if (process.platform === 'win32') {
+      const quoted = args.map((a) => `"${a.replace(/"/g, '')}"`);
+      spawn('code', quoted, { shell: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else {
+      const child = spawn('code', args, { detached: true, stdio: 'ignore' });
+      child.on('error', () => shell.openPath(target));
+      child.unref();
+    }
     return true;
   } catch {
     shell.openPath(target);

@@ -11,7 +11,11 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 
-const DIR = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Ollama');
+// On Linux `ollama serve` logs to ~/.ollama/logs; the systemd service logs to the journal instead.
+const DIR =
+  process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Ollama')
+    : path.join(os.homedir(), '.ollama', 'logs');
 const HOST = { host: '127.0.0.1', port: 11434 };
 const ID = 'ollama:server';
 
