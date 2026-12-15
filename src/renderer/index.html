@@ -44,6 +44,21 @@
       </div>
     </header>
 
+    <!-- shown only when Claude's login ran out: one button fixes it -->
+    <div class="signin-banner" id="claudeSignIn" role="alert" hidden>
+      <span class="signin-dot"></span>
+      <div class="signin-text">
+        <b id="claudeSignInTitle">Claude needs you to sign in again</b>
+        <small id="claudeSignInHint">Your browser will open Claude's sign-in page. Afterwards, everything continues by itself.</small>
+        <form class="signin-code" id="claudeSignInCode" hidden>
+          <input id="claudeSignInCodeInput" placeholder="Page shows a code? Paste it here" autocomplete="off" spellcheck="false" />
+          <button class="btn" type="submit">OK</button>
+          <a href="#" id="claudeSignInOpen">Open page again</a>
+        </form>
+      </div>
+      <button class="btn primary" id="claudeSignInBtn">Sign in to Claude</button>
+    </div>
+
     <main class="app">
       <!-- left: the board, every agent and task as a card -->
       <section class="board panel-float" id="panel-board">

@@ -17,8 +17,11 @@ module.exports = {
       const m = /rollout-.*?([0-9a-f]{8}-[0-9a-f-]{27,})(?:_[0-9a-f-]+)?\.jsonl(\.zst)?$/.exec(file);
       if (!m) return;
       const id = 'codex:' + path.basename(file).replace(/\.jsonl(\.zst)?$/, '');
+      // The file name carries the thread id too. Logs over the tail limit are
+      // read from the end, past session_meta, and resuming needs this id.
+      const uuid = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(m[1]);
       // A live session is plain .jsonl; it is compressed once finished.
-      if (!byId.has(id) || !m[2]) byId.set(id, { id, file });
+      if (!byId.has(id) || !m[2]) byId.set(id, { id, file, threadId: uuid ? uuid[1] : undefined });
     });
     return [...byId.values()];
   },

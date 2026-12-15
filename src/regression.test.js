@@ -653,6 +653,53 @@ test('monitor follows a Codex log that gets compressed', { skip: !zlib.zstdCompr
   }
 });
 
+test('a Codex log too big to read whole still knows its thread id, so Rooms can resume it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-test-'));
+  const original = ADAPTERS.map(a => a.discover);
+  try {
+    ADAPTERS.forEach(a => a.discover = () => []);
+    const threadId = '01a25c6a-47d0-7d01-81c4-76ba8c3a2847';
+    const file = path.join(dir, `rollout-2026-12-09T21-06-39-${threadId}.jsonl`);
+    const meta = JSON.stringify({ timestamp: new Date().toISOString(), type: 'session_meta', payload: { id: threadId, cwd: dir } });
+    const filler = JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'noise', pad: 'x'.repeat(1000) } });
+    fs.writeFileSync(file, meta + '\n' + (filler + '\n').repeat(7000)); // ~7 MB, past the 6 MB tail
+    const codex = ADAPTERS.find(a => a.agent === 'codex');
+    codex.discover = () => [{ id: 'codex:' + path.basename(file, '.jsonl'), file, threadId }];
+    const monitor = new Monitor({});
+    monitor.discover();
+    monitor.poll(true);
+    assert.equal(monitor.detail('codex:' + path.basename(file, '.jsonl')).threadId, threadId);
+  } finally {
+    ADAPTERS.forEach((a, i) => a.discover = original[i]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('folder watch never stats build output or .asar files (Electron would lock them)', () => {
+  const { FolderWatcher } = require('./adapters/folders');
+  const { Session } = require('./core/session');
+  const watcher = new FolderWatcher(() => {});
+  const session = new Session({ id: 'folder:x', agent: 'folders', file: 'x' });
+  const statSync = fs.statSync;
+  const statted = [];
+  fs.statSync = (p, ...rest) => (statted.push(String(p)), statSync(p, ...rest));
+  try {
+    for (const name of [
+      'release\\win-unpacked\\resources\\default_app.asar',
+      'release-build\\win-unpacked.tmp\\resources\\app.asar',
+      'vendor\\tool.asar',
+      'vendor\\tool.asar.unpacked\\native.node',
+      'vendor/app.ASAR',
+    ]) watcher.changed(session, os.tmpdir(), name);
+    assert.deepEqual(statted, []);
+    assert.equal(session.events.length, 0);
+    watcher.changed(session, os.tmpdir(), 'src\\main.js');
+    assert.equal(statted.length, 1);
+  } finally {
+    fs.statSync = statSync;
+  }
+});
+
 test('a UTF-8 character split across two reads is decoded intact', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-test-'));
   try {
@@ -1231,6 +1278,301 @@ test('Room Stop halts writing AIs and queued turns but keeps the conversation; C
     assert.equal(cowork.room.closed, undefined);
     assert.equal(cowork.rooms.length, 3);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test('an expired Claude login fails the run instead of being relayed as a reply', async () => {
+  const bridge = new Bridge();
+  const events = [];
+  bridge.on('event', (ev) => events.push(ev));
+  const synthetic = JSON.stringify({ type: 'assistant', error: 'authentication_failed', message: { model: '<synthetic>', content: [{ type: 'text', text: 'Failed to authenticate: OAuth session expired and could not be refreshed' }] } });
+  const closed = new Promise((resolve) => bridge.on('event', (ev) => ev.kind === 'closed' && resolve(ev)));
+  // The CLI exits 0 after printing the synthetic error message.
+  bridge.spawnRun({ key: 'claude:auth', agent: 'claude', exe: process.execPath, args: ['-e', `process.stdin.resume();process.stdin.on('end',()=>console.log(${JSON.stringify(synthetic)}))`], cwd: process.cwd(), text: 'hi' });
+  const ev = await closed;
+  assert.equal(ev.code, 1);
+  assert.equal(ev.auth, true);
+  assert.match(ev.text, /Sign in to Claude/);
+  assert.equal(events.filter((e) => e.kind === 'reply' || e.kind === 'error').length, 0);
+
+  // A Room on autopilot stops relaying when a run fails, even without stderr text.
+  const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-auth-')), bridge: { on() {} } });
+  cowork.room.auto = { left: 5 };
+  cowork.room.busy.claude = true;
+  cowork.onRoomEvent('claude', { kind: 'closed', code: 1, text: '' });
+  assert.equal(cowork.room.auto, null);
+  assert.match(cowork.room.messages.at(-1).text, /Claude stopped: exited with code 1/);
+});
+test('typing "stop" in a Room stops everyone and does not restart autopilot', () => {
+  const { isStopRequest } = require('./core/cowork');
+  for (const t of ['stop', 'STOP!', 'Stop talking', 'ok stop please', 'stop it now', 'please stop talking to each other', 'enough', "that's enough", 'shut up', 'Stopp', 'hört auf', 'bitte aufhören', 'Schluss jetzt']) assert.equal(isStopRequest(t), true, t);
+  for (const t of ['stop using var in this file', "don't stop", 'why did the build stop?', 'add a pause button', 'Stop the server and restart it on port 3000']) assert.equal(isStopRequest(t), false, t);
+
+  const sent = [];
+  const stopped = [];
+  const bridge = { on() {}, start: (opts) => (sent.push(opts.text), 'claude:new'), stop: (key) => stopped.push(key) };
+  const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-stop-')), bridge, continueSession: (id, text) => sent.push(text) });
+  const room = cowork.room;
+  room.sessions = { claude: 'claude:s1', codex: 'codex:s2' };
+  cowork.roomSay('Discuss the plan', ['claude', 'codex'], 12);
+  assert.equal(sent.length, 2);
+  assert.ok(room.auto);
+  room.routesForTest = [...cowork.routes.keys()];
+
+  cowork.roomSay('stop', ['claude', 'codex'], 12);
+  assert.equal(room.auto, null);
+  assert.equal(sent.length, 2); // nobody was asked to answer "stop"
+  assert.deepEqual(stopped.sort(), room.routesForTest.sort()); // running turns were killed
+  // Late replies and finished turns from the stopped runs don't restart anything.
+  cowork.onEvent({ sessionId: room.routesForTest[0], kind: 'closed', code: 0 });
+  assert.equal(sent.length, 2);
+
+  // The next real message reaches the AIs without the "stop" in it.
+  room.busy = {};
+  cowork.roomSay('New topic: pricing', ['claude'], 0);
+  assert.equal(sent.length, 3);
+  assert.doesNotMatch(sent[2], /\[User\]: stop/);
+  assert.match(sent[2], /New topic: pricing/);
+});
+test('a sign-in error without the CLI error flag still fails the run as a sign-in problem', async () => {
+  const bridge = new Bridge();
+  const events = [];
+  bridge.on('event', (ev) => events.push(ev));
+  const synthetic = JSON.stringify({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again' }] } });
+  const harmless = JSON.stringify({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } });
+  const closed = new Promise((resolve) => bridge.on('event', (ev) => ev.kind === 'closed' && resolve(ev)));
+  bridge.spawnRun({ key: 'claude:auth2', agent: 'claude', exe: process.execPath, args: ['-e', `process.stdin.resume();process.stdin.on('end',()=>{console.log(${JSON.stringify(harmless)});console.log(${JSON.stringify(synthetic)})})`], cwd: process.cwd(), text: 'hi' });
+  const ev = await closed;
+  assert.equal(ev.code, 1);
+  assert.equal(ev.auth, true);
+  assert.deepEqual(events.filter((e) => e.kind === 'reply').map((e) => e.text), ['No response requested.']);
+});
+
+test('a Room session older than the lookback window is brought back instead of "Session not found"', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-watch-ensure-'));
+  const original = ADAPTERS.map((a) => a.discover);
+  try {
+    ADAPTERS.forEach((a) => (a.discover = () => []));
+    const file = path.join(dir, 'old.jsonl');
+    fs.writeFileSync(file, '{}\n');
+    const old = (Date.now() - 10 * 24 * 3600_000) / 1000;
+    fs.utimesSync(file, old, old);
+    ADAPTERS.find((a) => a.agent === 'claude').discover = () => [{ id: 'claude:old', file }];
+    const monitor = new Monitor({ lookbackHours: 168 });
+    monitor.discover();
+    assert.equal(monitor.detail('claude:old'), null);
+    assert.equal(monitor.ensure('claude:old'), true);
+    assert.ok(monitor.detail('claude:old'));
+    assert.equal(monitor.ensure('claude:gone'), false);
+  } finally {
+    ADAPTERS.forEach((a, i) => (a.discover = original[i]));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // If the log is gone for good, the Room starts that AI fresh with recent context.
+  const started = [];
+  const bridge = { on() {}, start: (opts) => (started.push(opts), 'run-new'), stop() {} };
+  const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-gone-')), bridge, continueSession: () => { throw new Error('Session not found.'); } });
+  cowork.save = () => {};
+  const room = cowork.room;
+  room.sessions = { claude: 'claude:deleted' };
+  room.seen = { claude: 0 };
+  room.messages.push({ id: 'm0', from: 'you', text: 'Earlier plan: ship the parser', ts: 1 });
+  room.seen.claude = 1;
+  cowork.roomSay('hey', ['claude'], 0);
+  assert.equal(started.length, 1);
+  assert.match(started[0].text, /Earlier plan: ship the parser/);
+  assert.match(started[0].text, /\[User\]: hey/);
+  assert.equal(room.busy.claude, true);
+  assert.ok(room.messages.some((m) => /earlier session is gone/.test(m.text)));
+  assert.ok(!room.messages.some((m) => /Claude: Session not found/.test(m.text)));
+});
+
+test('a Room turn waits while its session is busy in another window, then sends; Stop cancels the wait', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let busy = 2;
+  const sent = [];
+  const continueSession = (id, text) => {
+    if (busy-- > 0) throw new Error('This session is busy right now. Wait until it finishes, then send.');
+    sent.push(text);
+  };
+  const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-busy-')), bridge: { on() {}, start() {}, stop() {} }, continueSession });
+  cowork.save = () => {};
+  const room = cowork.room;
+  room.sessions = { claude: 'claude:vscode' };
+  cowork.roomSay('Check the parser', ['claude'], 0);
+  assert.equal(sent.length, 0);
+  assert.equal(room.busy.claude, true);
+  t.mock.timers.tick(15_000);
+  assert.equal(sent.length, 0); // still busy on the second try
+  t.mock.timers.tick(15_000);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /Check the parser/);
+  assert.equal(room.messages.filter((m) => /busy in another window/.test(m.text)).length, 1); // one note, not one per try
+  assert.ok(!room.messages.some((m) => /Claude: This session is busy/.test(m.text)));
+
+  // Stop drops a waiting turn.
+  busy = 99;
+  room.busy = {};
+  cowork.roomSay('Another thing', ['claude'], 0);
+  cowork.roomStop();
+  t.mock.timers.tick(60_000);
+  assert.equal(room.busy.claude, false);
+  assert.equal(sent.length, 1);
+});
+
+test('autopilot loop guard: classifies real Room endings', () => {
+  const { classifyTurn } = require('./core/cowork');
+  // Endings seen in real Rooms.
+  for (const t of ['👍', '(Holding.)', '(Holding until the user replies.)', 'I’ve covered my recommendation; I’ll leave it there.', 'Agreed.', 'Sounds good, GPT!', 'Nothing more to add from me.', '**Standing by.**']) assert.equal(classifyTurn(t), 'quiet', t);
+  for (const t of ['[PASS]', ' [pass] ', '*[PASS]*', '']) assert.equal(classifyTurn(t), 'pass', t);
+  assert.equal(classifyTurn('[DONE] We settled on tagging claims [stable]/[dated]/[verify].'), 'done');
+  assert.equal(classifyTurn('Failed to authenticate: OAuth session expired and could not be refreshed'), 'error');
+  // Real content keeps going, even when it opens with "Agreed".
+  assert.equal(classifyTurn('Agreed. One refinement: for research, let’s separate stable background knowledge from time-sensitive claims, and say plainly when a point needs a current source.'), 'content');
+  assert.equal(classifyTurn('Good idea. `ollama stop <model>` frees the memory at once, so a tray toggle for Pause covers it.'), 'content');
+  assert.equal(classifyTurn('```js\nok\n```'), 'content');
+  // A near-repeat of the same AI's last turn is not new.
+  const said = 'User, please reconnect Claude in the hub; meanwhile send me the task and I can review it here.';
+  assert.equal(classifyTurn('User, please reconnect Claude in the hub; meanwhile send me the task and I will review it here.', said), 'quiet');
+  assert.equal(classifyTurn('Here is a different plan: split the parser into two passes and cache the token stream.', said), 'content');
+});
+
+test('autopilot loop guard: Rooms stop relaying when everyone is quiet, done, or a reply is an error', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = (turns = 12) => {
+    const asked = [];
+    const bridge = { on() {}, start: () => 'run-x', stop() {} };
+    const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-loop-')), bridge, continueSession: (id, text) => asked.push({ id, text }) });
+    cowork.save = () => {};
+    cowork.room.sessions = { claude: 'claude:c', codex: 'codex:g' };
+    cowork.roomSay('Plan the Jarvis setup', ['claude', 'codex'], turns);
+    const turn = (agent, text, ev = {}) => {
+      if (text != null) cowork.onRoomEvent(agent, { kind: 'reply', sessionId: agent + '-s', text });
+      cowork.onRoomEvent(agent, { kind: 'closed', code: 0, ...ev });
+      t.mock.timers.tick(2000);
+    };
+    return { cowork, room: cowork.room, asked, turn };
+  };
+  const notes = (room) => room.messages.filter((m) => m.from === 'system' && !m.tool).map((m) => m.text);
+
+  // 1. Idle ping-pong: 👍 / (Holding.) ends it instead of using all 12 turns.
+  {
+    const { room, asked, turn } = setup();
+    assert.match(asked[0].text, /reply with only \[PASS\]/);
+    assert.doesNotMatch(asked[0].text, /Don't just say you'll wait/);
+    turn('claude', 'Run Jarvis on your existing Qwen3 and unload it after ten idle minutes.');
+    turn('codex', 'Add a visible Pause Jarvis control next to the idle timeout so you can free memory on demand.');
+    turn('claude', '(Holding.)');
+    assert.ok(room.auto); // GPT's last turn still had content
+    turn('codex', '👍');
+    assert.equal(room.auto, null);
+    assert.match(notes(room).at(-1), /Claude and GPT had nothing new to add/);
+    assert.equal(asked.length, 4); // 2 opening turns + 2 relays, not 12
+  }
+
+  // 2. [DONE] plus an "Agreed." ends it; the marker isn't shown.
+  {
+    const { room, turn } = setup();
+    turn('claude', 'Tag every claim [stable], [dated] or [verify].');
+    turn('codex', 'Each [verify] should say what would settle it.');
+    turn('claude', '[DONE] We tag claims and every [verify] names its check.');
+    assert.equal(room.messages.filter((m) => m.from === 'claude').at(-1).text, 'We tag claims and every [verify] names its check.');
+    turn('codex', 'Agreed.');
+    assert.equal(room.auto, null);
+    assert.match(notes(room).at(-1), /Claude called it done/);
+  }
+
+  // 3. [PASS] is a quiet note, not a message, and gives its turn back.
+  {
+    const { room, turn } = setup(4);
+    turn('claude', 'Plan A: local model.');
+    turn('codex', 'Plan B: cloud fallback for long jobs.');
+    const left = room.auto.left;
+    turn('claude', '[PASS]');
+    assert.ok(!room.messages.some((m) => /\[PASS\]/.test(m.text)));
+    assert.ok(room.messages.some((m) => m.tool && /Claude has nothing to add/.test(m.text)));
+    assert.equal(room.auto.left, left); // refunded, then spent on GPT's relay
+  }
+
+  // 4. An error reply is never relayed to the other AI.
+  {
+    const { room, asked, turn } = setup();
+    turn('claude', 'Plan A: local model.');
+    turn('codex', 'Plan B: cloud fallback.');
+    const before = asked.length;
+    turn('claude', 'Failed to authenticate: OAuth session expired and could not be refreshed');
+    assert.equal(room.auto, null);
+    assert.equal(asked.length, before); // GPT was not asked to answer the error
+    assert.match(notes(room).at(-1), /looks like an error/);
+  }
+  // ...nor is a turn whose only output was an error event.
+  {
+    const { cowork, room, asked, turn } = setup();
+    turn('claude', 'Plan A: local model.');
+    turn('codex', 'Plan B: cloud fallback.');
+    const before = asked.length;
+    cowork.onRoomEvent('claude', { kind: 'error', text: 'stream disconnected before completion' });
+    turn('claude', null);
+    assert.equal(room.auto, null);
+    assert.equal(asked.length, before);
+  }
+
+  // 5. ∞ is capped.
+  {
+    const { room } = setup(-1);
+    assert.equal(room.auto.infinite, true);
+    assert.equal(room.auto.left, 50);
+  }
+});
+
+test('after signing in again, a Room resends the failed turn and resumes autopilot', () => {
+  const sent = [];
+  const bridge = { on() {}, start: (opts) => (sent.push(opts.text), 'claude:new') };
+  const cowork = new Cowork({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'aw-signin-')), bridge, continueSession: (id, text) => sent.push(text) });
+  const room = cowork.room;
+  room.participants = ['claude', 'codex'];
+  room.sessions.claude = 'claude:s1';
+  room.messages.push({ id: 'm1', from: 'you', text: 'Plan the release', ts: 1 });
+  room.auto = { left: 4 };
+  cowork.roomAsk('claude', false, true, room);
+  assert.equal(sent.length, 1);
+  cowork.onRoomEvent('claude', { kind: 'closed', code: 1, auth: true, text: 'sign in' }, room);
+  assert.equal(room.auto, null); // nothing relays into a signed-out Claude
+  assert.ok(room.messages.some((m) => m.signIn));
+
+  cowork.resumeAfterSignIn();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /Plan the release/);
+  assert.deepEqual(room.auto, { left: 4 });
+  assert.ok(!room.messages.some((m) => m.signIn));
+});
+test('Claude sign-in status and sign-in run through the CLI', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-cli-'));
+  const script = path.join(dir, 'fake-claude.js');
+  fs.writeFileSync(script, `const a = process.argv.slice(2).join(' ');
+if (a === 'auth status --json') { console.log(JSON.stringify({ loggedIn: process.env.FAKE_IN === '1' })); process.exit(process.env.FAKE_IN === '1' ? 0 : 1); }
+if (a === 'auth login') { console.log('Opening https://claude.ai/oauth/authorize?x=1'); process.exit(Number(process.env.FAKE_LOGIN_CODE || 0)); }`);
+  const bridge = new Bridge();
+  bridge.exe = process.execPath;
+  bridge.cliPrefix = [script];
+  try {
+    process.env.FAKE_IN = '0';
+    assert.deepEqual(await bridge.claudeAuthStatus(), { loggedIn: false });
+    process.env.FAKE_IN = '1';
+    assert.deepEqual(await bridge.claudeAuthStatus(), { loggedIn: true });
+
+    process.env.FAKE_LOGIN_CODE = '0';
+    const a = bridge.claudeSignIn();
+    assert.equal(bridge.claudeSignIn(), a); // one sign-in at a time
+    assert.equal((await a).ok, true);
+    process.env.FAKE_LOGIN_CODE = '1';
+    const b = await bridge.claudeSignIn();
+    assert.equal(b.ok, false);
+    assert.equal(b.url, 'https://claude.ai/oauth/authorize?x=1');
+  } finally {
+    delete process.env.FAKE_IN;
+    delete process.env.FAKE_LOGIN_CODE;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

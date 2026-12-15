@@ -32,13 +32,69 @@ const NEW_SESSION_CONTEXT = 60; // conversation messages a fresh Room session st
 const NOTES_FILE = 'ROOM_NOTES.md'; // shared facts, kept in the first work folder
 const NOTES_MAX = 12000;
 // Tool-activity lines ("Claude: PowerShell") are UI noise, not conversation.
-const isToolNote = (m) => m.tool || (m.from === 'system' && /^(Claude|GPT|Ollama): [\w.:-]+$/.test(m.text));
+const isToolNote = (m) => m.tool || m.control || (m.from === 'system' && /^(Claude|GPT|Ollama): [\w.:-]+$/.test(m.text));
+// A message that only tells the AIs to stop: "stop", "Stop talking now!",
+// "enough", "ok stop please", "halt", German "stopp" / "hört auf" / "Schluss".
+// "stop using var" is an instruction, not a stop, so it doesn't match.
+const STOP_WORD = /^(stop+|halt|pause|enough|quiet|silence|shut up|be quiet|cut it out|that'?s enough|stopp+|aufhören|hört auf|hoer?t auf|ruhe|schluss|genug)$/;
+const STOP_FILLER = new Set(['ok', 'okay', 'hey', 'please', 'pls', 'now', 'right', 'it', 'talking', 'chatting', 'everyone', 'everybody', 'all', 'both', 'of', 'you', 'guys', 'there', 'thanks', 'thank', 'the', 'conversation', 'discussion', 'to', 'each', 'other', 'and', 'wait', 'for', 'me', 'jetzt', 'bitte', 'alle', 'beide', 'danke', 'mal', 'sofort', 'reden']);
+function isStopRequest(text) {
+  const words = String(text).toLowerCase().replace(/[^\p{L}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 8) return false;
+  // Some stop word or phrase, and nothing around it but filler.
+  for (let i = 0; i < words.length; i++) {
+    for (let n = Math.min(3, words.length - i); n >= 1; n--) {
+      if (!STOP_WORD.test(words.slice(i, i + n).join(' '))) continue;
+      if ([...words.slice(0, i), ...words.slice(i + n)].every((x) => STOP_FILLER.has(x))) return true;
+    }
+  }
+  return false;
+}
+// ---- autopilot loop guard ----
+// On autopilot the AIs may answer [PASS] (nothing to add) or [DONE] (settled).
+// Models don't always use them, so the hub also treats acknowledgements,
+// near-repeats and error text as "nothing new". When every AI's latest turn
+// is quiet or done, the relay stops instead of burning the remaining turns.
+const AUTO_INFINITE_CAP = 50; // ∞ autopilot still stops here
+const PASS = /^[\s*_`>(]*\[PASS\][\s*_`.)!]*$/i;
+const DONE = /\[DONE\]:?/gi;
+const ACK_WHOLE = /^(agreed|ok(ay)?|sounds good|thanks?( you)?|great|perfect|fair( enough)?|got it|same( here)?|yes|yep|right|noted|understood|will do|done|cool|nice|exactly|absolutely)(,? (gpt|claude|ollama|everyone|all))?[.!]*$/i;
+const ACK_PHRASE = /\b(holding|standing by|stand by|nothing (new |more |further |else )?to add|leave it there|no further (input|comments?|points?|additions?)|waiting (for|on) (the )?user|over to (you|the user)|i'?ll wait|let'?s wait|until the user (replies|responds|weighs in)|that covers it|we'?re aligned|i'?ve (said|covered) (my|what))\b/i;
+const ERROR_TEXT = /^(failed to authenticate|authentication (failed|error)|api error|error:|request failed|rate[ -]limit|usage limit|you'?ve (hit|reached) your|overloaded|internal server error|service unavailable|invalid api key|\d{3} \{)/i;
+
+function words(text) {
+  return new Set(String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+}
+// "pass" | "done" | "quiet" (ack or repeat) | "error" | "content"
+function classifyTurn(text, previous) {
+  const t = String(text || '').trim();
+  if (!t || PASS.test(t)) return 'pass';
+  if (/\[DONE\]/i.test(t)) return 'done';
+  if (t.length < 400 && ERROR_TEXT.test(t)) return 'error';
+  if (!/```/.test(t)) {
+    const plain = t.replace(/[*_`>#()\[\]"“”]/g, '').trim();
+    if (!/[\p{L}\p{N}]/u.test(plain)) return 'quiet'; // only emoji / punctuation
+    if (plain.length <= 160 && (ACK_WHOLE.test(plain) || ACK_PHRASE.test(plain))) return 'quiet';
+  }
+  if (previous) {
+    // Near-repeat of this AI's own last turn.
+    const a = words(t);
+    const b = words(previous);
+    let same = 0;
+    for (const w of a) if (b.has(w)) same++;
+    if (a.size && same / (a.size + b.size - same) >= 0.8) return 'quiet';
+  }
+  return 'content';
+}
+
 // How every AI in a Room should work; sent with each session's first turn.
 const WORKING_RULES =
   "Don't assume facts about the user's setup, goals or constraints: check them with your tools when you can, otherwise ask, and label any remaining guess as a guess. " +
   "Aim for ambitious, creative, out-of-the-box solutions and concrete results (real options, real numbers) rather than only safe caveats; name the risks, but don't let them shrink the answer.";
 // Live-only Room state, never written to disk.
-const TRANSIENT = ['busy', 'auto', 'pipeline', 'buildLoop', 'scriptApprovals', 'browserApprovals'];
+const TRANSIENT = ['busy', 'auto', 'pipeline', 'buildLoop', 'scriptApprovals', 'browserApprovals', 'signInWait', 'waitBusy'];
+const BUSY_RETRY_MS = 15_000; // a Room turn waits for a session busy in another window
+const BUSY_RETRIES = 40; // …for up to 10 minutes
 const BUILD_ROUNDS = 3; // default automatic Builder → Reviewer rounds per request
 const REVIEW_VERDICT =
   'End your reply with exactly one of these lines: "VERDICT: READY" (nothing blocking), ' +
@@ -388,11 +444,14 @@ class Cowork extends EventEmitter {
     const keys = this.stopRoomRuns(room, agent);
     const stopped = Object.keys(room.busy || {}).filter((a) => room.busy[a] && (!agent || a === agent));
     for (const a of stopped) room.busy[a] = false;
+    // Turns waiting for a session that's busy elsewhere are dropped too.
+    if (room.waitBusy) for (const a of Object.keys(room.waitBusy)) if (!agent || a === agent) delete room.waitBusy[a];
     const queued = !agent && (room.auto || room.pipeline);
     if (!agent) {
       room.auto = null;
       room.pipeline = null;
       room.buildLoop = null;
+      delete room.signInWait; // don't restart anything after a later sign-in
     } else if (room.pipeline) room.pipeline = room.pipeline.filter((a) => a !== agent);
     room.buildLoop = null; // any Stop hands control back to the user
     if (room.auto && agent) room.auto.agents = room.auto.agents.filter((a) => a !== agent);
@@ -437,7 +496,16 @@ class Cowork extends EventEmitter {
     agents = room.workflow === 'free' ? agents.filter((a) => NAMES[a]) : room.team.map((m) => m.agent);
     room.participants = agents;
     room.missionId = this.spaces.some((space) => space.id === missionId) ? missionId : room.missionId && missionId == null ? room.missionId : null;
-    room.messages.push({ id: 'm' + Date.now().toString(36), from: 'you', text, ts: Date.now(), missionId: room.missionId || null });
+    // "stop", "enough", "stop talking" … works like the Stop button: nobody
+    // answers it, autopilot isn't restarted, and the AIs never see it.
+    const stop = isStopRequest(text);
+    room.messages.push({ id: 'm' + Date.now().toString(36), from: 'you', text, ts: Date.now(), missionId: room.missionId || null, ...(stop && { control: true }) });
+    if (stop) {
+      this.roomStop(null, room, false);
+      room.messages.push({ id: 'm' + Date.now().toString(36) + 's', from: 'system', text: 'Stopped — nobody answers until you write again.', ts: Date.now(), control: true });
+      this.emit('change');
+      return;
+    }
     if (room.workflow === 'build') {
       room.auto = null;
       room.pipeline = this.buildOrder(room);
@@ -512,7 +580,7 @@ class Cowork extends EventEmitter {
 
   setAuto(agents, turns, room = this.room) {
     room.auto = room.workflow !== 'build' && (turns > 0 || turns === -1) && agents.length > 1
-      ? { left: turns === -1 ? Number.MAX_SAFE_INTEGER : turns, total: turns === -1 ? -1 : turns, infinite: turns === -1, agents }
+      ? { left: turns === -1 ? AUTO_INFINITE_CAP : turns, total: turns === -1 ? -1 : turns, infinite: turns === -1, agents, turn: {}, prev: {}, last: {} }
       : null;
   }
 
@@ -637,14 +705,51 @@ class Cowork extends EventEmitter {
   autoNext(justSpoke, room = this.room) {
     const auto = room.auto;
     if (!auto) return;
-    for (const other of auto.agents) {
+    const turn = (auto.turn ||= {});
+    const prev = (auto.prev ||= {});
+    const last = (auto.last ||= {});
+    const said = turn[justSpoke] || '';
+    delete turn[justSpoke];
+    // An error event with no reply at all is a failed turn, not a pass.
+    const failed = auto.failed && auto.failed[justSpoke];
+    if (auto.failed) delete auto.failed[justSpoke];
+    const kind = failed && !said.trim() ? 'error' : classifyTurn(said, prev[justSpoke]);
+    last[justSpoke] = kind;
+    if (kind !== 'pass') prev[justSpoke] = said;
+    const stop = (text) => {
+      room.auto = null;
+      this.roomNote(text, room);
+    };
+    const names = (list) => list.map((a) => NAMES[a] || a).join(' and ');
+    if (kind === 'error') {
+      // Relaying an error only makes the others answer it.
+      stop(`autopilot stopped — ${NAMES[justSpoke]}’s reply looks like an error, so it wasn’t passed on. Your move.`);
+      return this.save();
+    }
+    // A [PASS] gives its turn back.
+    if (kind === 'pass' && !auto.infinite && auto.total > 0) auto.left = Math.min(auto.total, auto.left + 1);
+    // Everyone's latest turn says nothing new (or "done"): stop relaying.
+    const agents = auto.agents || [];
+    if (agents.length > 1 && agents.every((a) => ['pass', 'quiet', 'done'].includes(last[a]))) {
+      const done = agents.filter((a) => last[a] === 'done');
+      stop(done.length
+        ? `autopilot stopped — ${names(done)} called it done and nobody had more to add. Your move.`
+        : `autopilot stopped — ${names(agents)} had nothing new to add. Your move.`);
+      return this.save();
+    }
+    for (const other of agents) {
       if (other === justSpoke || room.busy[other] || auto.left <= 0) continue;
       auto.left--;
       this.roomAsk(other, true, true, room);
     }
-    if (auto.left <= 0 && !auto.agents.some((a) => room.busy[a])) {
-      room.auto = null;
-      this.roomNote(`autopilot finished after ${auto.total} turns — your move`, room);
+    if (!agents.some((a) => room.busy[a])) {
+      if (auto.left <= 0) {
+        stop(auto.infinite ? `autopilot stopped after ${AUTO_INFINITE_CAP} turns, the limit for ∞ — your move` : `autopilot finished after ${auto.total} turns — your move`);
+      } else {
+        // Nobody had anything new to answer (or the send failed): don't
+        // leave autopilot "on" with nothing running.
+        stop('autopilot stopped — nobody had anything new to answer. Your move.');
+      }
     }
     this.save();
   }
@@ -748,12 +853,17 @@ class Cowork extends EventEmitter {
     }
     if (room.direction) prompt = `Current Room direction:\n${room.direction}\n\n${prompt}`;
     if (note) prompt += `\n\n${note}`;
-    else if (onAuto) {
-      const left = room.auto ? (room.auto.infinite ? '∞' : room.auto.left) : 0;
-      prompt +=
-        `\n\n(Autopilot: the hub relays your reply straight to ${other}; ${left} relayed turn${left === 1 ? '' : 's'} left before the user steps in. ` +
-        `Talk to ${other} directly and use your turn to move the current conversation or task forward. Don't just say you'll wait, switch topics, or end the task early.)`;
-    } else if (discuss) prompt += `\n\n(Respond to ${other}'s latest message.)`;
+    else {
+      if (discuss && !onAuto) prompt += `\n\n(Respond to ${other}'s latest message.)`;
+      if (room.auto) {
+        const left = room.auto.infinite ? '∞' : room.auto.left;
+        prompt +=
+          `\n\n(Autopilot: the hub relays your reply straight to ${other}; ${left} relayed turn${left === 1 ? '' : 's'} left before the user steps in. ` +
+          `Talk to ${other} directly and use your turn to move the current conversation or task forward. ` +
+          `If you have nothing new to add, reply with only [PASS]. If the question is settled, start your reply with [DONE] and give the user a one-line summary. ` +
+          `Don't send acknowledgements or "holding" messages: they end autopilot.)`;
+      }
+    }
     if (agent === 'ollama') {
       prompt =
         `You are Ollama, an active participant in this ongoing group conversation with ${other}. ` +
@@ -770,6 +880,7 @@ class Cowork extends EventEmitter {
     // failed send retries the same messages next turn.
     const sentUpTo = msgs.length;
     const delivered = () => {
+      (room.sentFrom ||= {})[agent] = seen; // to resend this turn if sign-in lapsed
       room.seen[agent] = sentUpTo;
       if (restoreOllamaContext) this.ollamaRestored.add(room.id);
       rulesSent[agent] = sessionId || 'new';
@@ -786,6 +897,7 @@ class Cowork extends EventEmitter {
         }
         this.routes.set(agent === 'ollama' ? `${sessionId}#room` : sessionId, { type: 'room', agent, roomId: room.id });
         this.continueSession(sessionId, prompt);
+        if (room.waitBusy) delete room.waitBusy[agent];
         delivered();
       } else {
         const folders = room.folders || [];
@@ -795,11 +907,63 @@ class Cowork extends EventEmitter {
       }
     } catch (err) {
       room.busy[agent] = false;
+      if (sessionId && /^(Session not found|Could not find this conversation)/.test(err.message)) {
+        // Its log is gone (deleted or moved): start this AI fresh with the
+        // recent conversation rather than leaving the Room stuck.
+        delete room.sessions[agent];
+        delete room.seen[agent];
+        room.messages.push({ id: 'm' + Date.now().toString(36) + 'r', from: 'system', text: `${NAMES[agent]}’s earlier session is gone, so it starts a new one with the recent conversation.`, ts: Date.now() });
+        return this.roomAsk(agent, discuss, onAuto, room, note);
+      }
+      if (sessionId && /session is busy right now/i.test(err.message)) {
+        // The same session is working in another window (e.g. VS Code). Wait
+        // and send when it's free, rather than failing the Room's turn.
+        const waits = (room.waitBusy ||= {});
+        const prior = waits[agent];
+        const tries = prior ? prior.tries + 1 : 1;
+        if (tries <= BUSY_RETRIES) {
+          const token = { tries };
+          waits[agent] = token;
+          room.busy[agent] = true; // the Room shows it as working, and Stop cancels it
+          if (!prior) room.messages.push({ id: 'm' + Date.now().toString(36) + 'w', from: 'system', text: `${NAMES[agent]} is busy in another window; the Room sends this turn as soon as it’s free.`, ts: Date.now() });
+          setTimeout(() => {
+            if (room.waitBusy && room.waitBusy[agent] === token) {
+              room.busy[agent] = false;
+              this.roomAsk(agent, discuss, onAuto, room, note);
+            }
+          }, BUSY_RETRY_MS);
+          this.emit('change');
+          return;
+        }
+        delete waits[agent];
+        err = new Error(`still busy in another window after ${Math.round((BUSY_RETRIES * BUSY_RETRY_MS) / 60000)} minutes. Send again when it’s free.`);
+      }
+      if (room.waitBusy && room.waitBusy[agent]) delete room.waitBusy[agent];
       room.pipeline = null;
       room.buildLoop = null;
       room.messages.push({ id: 'm' + Date.now().toString(36), from: 'system', text: `${NAMES[agent]}: ${err.message}`, ts: Date.now() });
       this.save();
     }
+  }
+
+  // After the user signs in again: resend every turn that failed for sign-in
+  // and put autopilot / the build loop back the way it was.
+  resumeAfterSignIn() {
+    for (const room of this.rooms) {
+      const waiting = room.signInWait;
+      if (!waiting) continue;
+      delete room.signInWait;
+      room.messages = room.messages.filter((m) => !m.signIn);
+      for (const [agent, w] of Object.entries(waiting)) {
+        room.seen[agent] = w.seen;
+        if (w.auto) room.auto = w.auto;
+        if (w.pipeline) room.pipeline = w.pipeline;
+        if (w.buildLoop) room.buildLoop = w.buildLoop;
+        this.roomAsk(agent, false, !!room.auto, room);
+      }
+    }
+    this.save();
+    this.emit('change');
   }
 
   roomClear() {
@@ -873,9 +1037,27 @@ class Cowork extends EventEmitter {
       const cut = ev.text.search(/\n?\s*\[(User|Claude|GPT|Ollama)\]\s*:/);
       if (cut === 0) return;
       if (cut > 0) ev = { ...ev, text: ev.text.slice(0, cut).trim() };
+      // Remember what this AI said this turn; autopilot judges it when the turn closes.
+      if (room.auto) {
+        const turn = (room.auto.turn ||= {});
+        turn[agent] = turn[agent] ? `${turn[agent]}\n\n${ev.text}` : ev.text;
+      }
       // Several text blocks in one turn become one message.
       const last = room.messages[room.messages.length - 1];
       const turnKey = ev.sessionId + ':' + (room.turn || 0);
+      const mine = last && last.from === agent && last.turnKey === turnKey;
+      // [PASS] isn't a message: show a quiet note (the AIs never see it).
+      if (PASS.test(ev.text)) {
+        if (mine && last.streamed) room.messages.pop();
+        room.messages.push({ id: 'm' + Date.now().toString(36) + 'p', from: 'system', text: `${NAMES[agent]} has nothing to add`, ts: Date.now(), tool: true });
+        if (room === this.room) this.emit('change');
+        this.save();
+        return;
+      }
+      if (/\[DONE\]/i.test(ev.text)) {
+        ev = { ...ev, text: ev.text.replace(DONE, '').replace(/^\s*[-–—:]\s*/, '').trim() };
+        if (!ev.text) return;
+      }
       if (last && last.from === agent && last.turnKey === turnKey) {
         if (last.streamed) last.text = ev.text;
         else last.text += '\n\n' + ev.text;
@@ -889,8 +1071,15 @@ class Cowork extends EventEmitter {
       return;
     } else if (ev.kind === 'closed') {
       room.busy[agent] = false;
-      if (ev.code && ev.text) {
-        room.messages.push({ id: 'm' + Date.now().toString(36), from: 'system', text: `${NAMES[agent]} stopped: ${ev.text}`, ts: Date.now() });
+      if (ev.code && ev.auth) {
+        // Signed out: park the turn (and any autopilot) until the user signs in.
+        (room.signInWait ||= {})[agent] = { seen: (room.sentFrom || {})[agent] ?? room.seen[agent] ?? 0, auto: room.auto, pipeline: room.pipeline, buildLoop: room.buildLoop };
+        room.messages.push({ id: 'm' + Date.now().toString(36), from: 'system', text: `${NAMES[agent]} is waiting for you to sign in again — use the “Sign in to Claude” button. The conversation continues by itself afterwards.`, ts: Date.now(), signIn: true });
+        room.auto = null;
+        room.pipeline = null;
+        room.buildLoop = null;
+      } else if (ev.code) {
+        room.messages.push({ id: 'm' + Date.now().toString(36), from: 'system', text: `${NAMES[agent]} stopped: ${ev.text || `exited with code ${ev.code}`}`, ts: Date.now() });
         room.auto = null; // don't keep relaying into a failure
         room.pipeline = null;
         room.buildLoop = null;
@@ -907,9 +1096,10 @@ class Cowork extends EventEmitter {
       }
     } else if (ev.kind === 'error') {
       room.messages.push({ id: 'm' + Date.now().toString(36), from: 'system', text: `${NAMES[agent]}: ${ev.text}`, ts: Date.now() });
+      if (room.auto) (room.auto.failed ||= {})[agent] = true;
     } else return;
     this.save();
   }
 }
 
-module.exports = { Cowork, ROLES };
+module.exports = { Cowork, ROLES, isStopRequest, classifyTurn };

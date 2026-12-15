@@ -1367,6 +1367,37 @@ $('limitBars').addEventListener('click', async (e) => {
 
 window.watch.onTelemetry(() => renderMeters());
 window.watch.onAgentEvent(onAgentEvent);
+
+// Claude sign-in: a single button whenever Claude's login has run out.
+function renderClaudeAuth(s) {
+  const box = $('claudeSignIn');
+  box.hidden = !s.needed;
+  box.classList.toggle('busy', !!s.busy);
+  $('claudeSignInTitle').textContent = s.busy ? 'Waiting for you in the browser…' : s.error ? 'Sign-in didn’t finish' : 'Claude needs you to sign in again';
+  $('claudeSignInHint').textContent = s.busy
+    ? 'Approve the sign-in on the page that opened, then come back here.'
+    : s.error ? 'Nothing was lost. Press the button to try once more.' : 'Your browser will open Claude’s sign-in page. Afterwards, everything continues by itself.';
+  $('claudeSignInBtn').textContent = s.busy ? 'Cancel' : s.error ? 'Try again' : 'Sign in to Claude';
+  $('claudeSignInBtn').dataset.busy = s.busy ? '1' : '';
+  $('claudeSignInCode').hidden = !(s.busy && s.url);
+  if (!s.busy) $('claudeSignInCodeInput').value = '';
+}
+$('claudeSignInCode').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = $('claudeSignInCodeInput').value.trim();
+  if (code) window.watch.claudeAuth.sendCode(code);
+  $('claudeSignInCodeInput').value = '';
+});
+$('claudeSignInOpen').addEventListener('click', (e) => {
+  e.preventDefault();
+  window.watch.claudeAuth.openPage();
+});
+$('claudeSignInBtn').addEventListener('click', () => {
+  if ($('claudeSignInBtn').dataset.busy) window.watch.claudeAuth.cancel();
+  else window.watch.claudeAuth.signIn();
+});
+window.watch.claudeAuth.onChange(renderClaudeAuth);
+window.watch.claudeAuth.state().then(renderClaudeAuth);
 window.watch.onSelect((id) => openDrawer(id));
 
 // Just the running timers tick every second; cards redraw only on changes.
