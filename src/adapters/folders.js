@@ -5,7 +5,10 @@ const fs = require('fs');
 const path = require('path');
 const { Session } = require('../core/session');
 
-const IGNORE = /(^|[\\/])(\.git|node_modules|__pycache__|\.venv|venv|dist|build|out|\.next|\.cache|\.idea|\.vs)([\\/]|$)/;
+const IGNORE = /(^|[\\/])(\.git|node_modules|__pycache__|\.venv|venv|dist|build|out|release(-[\w-]+)?|\.next|\.cache|\.idea|\.vs)([\\/]|$)/;
+// Electron opens anything named *.asar as an archive on stat and keeps the
+// handle, which locks build output (electron-builder then fails with EBUSY).
+const ASAR = /\.asar(\.unpacked)?([\\/]|$)/i;
 const QUIET_MS = 60_000; // a burst of edits ends after a minute of silence
 
 class FolderWatcher {
@@ -39,7 +42,7 @@ class FolderWatcher {
   }
 
   changed(session, folder, name) {
-    if (IGNORE.test(name)) return;
+    if (IGNORE.test(name) || ASAR.test(name)) return;
     const full = path.join(folder, name);
     let exists = true;
     try {
@@ -71,4 +74,4 @@ class FolderWatcher {
   }
 }
 
-module.exports = { FolderWatcher };
+module.exports = { FolderWatcher, IGNORE, ASAR };

@@ -140,7 +140,7 @@ function renderRoom() {
   for (const b of document.querySelectorAll('[data-auto]')) b.classList.toggle('on', (b.dataset.auto === 'Infinity' ? Infinity : Number(b.dataset.auto)) === co.autoTurns);
   $('roomStopNow').hidden = !(r.auto || r.pipeline || Object.values(r.busy || {}).some(Boolean));
   $('roomAutoStatus').hidden = !r.auto && !r.pipeline;
-  if (r.auto) $('roomAutoStatus').textContent = r.auto.infinite ? '∞ agents are discussing until you press Stop' : `↻ ${r.auto.left} of ${r.auto.total} relay turns left`;
+  if (r.auto) $('roomAutoStatus').textContent = r.auto.infinite ? `∞ agents are discussing until they’re done or you press Stop (at most ${r.auto.left} more turns)` : `↻ ${r.auto.left} of ${r.auto.total} relay turns left`;
   else if (r.pipeline) $('roomAutoStatus').textContent = `Build: next ${r.pipeline.map((a) => agentOf(a).label).join(' → ')}`;
 }
 

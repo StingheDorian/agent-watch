@@ -155,6 +155,7 @@ function start() {
 
   registerIpc();
   registerCoworkIpc();
+  registerClaudeAuth();
 }
 
 function createWindow() {
@@ -475,6 +476,7 @@ function registerIpc() {
     }
     send('agent:event', ev);
     cowork.onEvent(ev);
+    claudeAuthEvent(ev);
     if (ev.kind === 'sent') setTimeout(() => (monitor.discover(), monitor.poll()), 300);
     if (ev.kind === 'closed') {
       // Let the watcher read the final records first, then close the turn.
@@ -593,6 +595,8 @@ function sendToSession(sessionId, text, mode, { hubOwned = false } = {}) {
   if (hubOwned && /^ollama:/.test(sessionId) && !monitor.detail(sessionId)) {
     monitor.ollamaEvent({ agent: 'ollama', kind: 'started', sessionId, raw: sessionId });
   }
+  // A Room's session may have aged out of the watched list; bring it back.
+  if (hubOwned && !monitor.detail(sessionId)) monitor.ensure(sessionId);
   const d = monitor.detail(sessionId);
   if (!d) throw new Error('Session not found.');
   const l = d.agent === 'claude' ? live.get(d.id.slice('claude:'.length)) : null;
@@ -694,6 +698,74 @@ function planLimits() {
   return out;
 }
 let limitsPrimed = false;
+
+// ---- Claude sign-in ------------------------------------------------------------
+// When Claude's login runs out, the user gets one button. It runs the CLI's own
+// browser sign-in; afterwards everything that failed for it is sent again.
+const claudeAuth = { needed: false, busy: false, error: '', url: null };
+const lastSent = new Map(); // run key -> text, to resend a direct chat
+const awaitingSignIn = new Map(); // session id -> text
+let signInNotified = false;
+
+function setClaudeAuth(patch) {
+  Object.assign(claudeAuth, patch);
+  send('claude-auth', { ...claudeAuth });
+  if (claudeAuth.needed && !claudeAuth.busy && !signInNotified && Notification.isSupported()) {
+    signInNotified = true;
+    const n = new Notification({ title: 'Claude needs you to sign in again', body: 'Click here, then press “Sign in to Claude”.', icon: statusIcon('attention', 64) });
+    n.on('click', () => showWindow());
+    n.show();
+  }
+}
+
+function claudeAuthEvent(ev) {
+  if (ev.agent !== 'claude') return;
+  if (ev.kind === 'sent') lastSent.set(ev.sessionId, ev.text);
+  if (ev.kind !== 'closed') return;
+  const text = lastSent.get(ev.sessionId);
+  lastSent.delete(ev.sessionId);
+  if (!ev.auth) return;
+  // Room turns are resumed by the Room itself; direct chats are resent here.
+  if (text && !cowork.routes.has(ev.sessionId)) awaitingSignIn.set(ev.sessionId, text);
+  setClaudeAuth({ needed: true, error: '' });
+}
+
+async function claudeSignIn() {
+  if (claudeAuth.busy) return { ...claudeAuth };
+  setClaudeAuth({ busy: true, error: '', url: null });
+  const r = await bridge.claudeSignIn();
+  const status = r.ok ? await bridge.claudeAuthStatus() : null;
+  if (!r.ok || (status && !status.loggedIn)) {
+    setClaudeAuth({ busy: false, error: r.error || 'Sign-in did not complete. Try again.', url: null });
+    return { ...claudeAuth };
+  }
+  signInNotified = false;
+  setClaudeAuth({ needed: false, busy: false, error: '', url: null });
+  cowork.resumeAfterSignIn();
+  for (const [id, text] of awaitingSignIn) {
+    awaitingSignIn.delete(id);
+    try { sendToSession(id, text); } catch (err) { send('agent:event', { sessionId: id, agent: 'claude', kind: 'error', text: `Could not resend: ${err.message}` }); }
+  }
+  return { ...claudeAuth };
+}
+
+// Catch an expired login before a message fails: at start, then twice an hour.
+async function checkClaudeAuth() {
+  if (claudeAuth.busy) return;
+  const s = await bridge.claudeAuthStatus();
+  if (s && !s.loggedIn) setClaudeAuth({ needed: true });
+}
+
+function registerClaudeAuth() {
+  ipcMain.handle('claude-auth:state', () => ({ ...claudeAuth }));
+  ipcMain.handle('claude-auth:signin', () => claudeSignIn());
+  ipcMain.handle('claude-auth:cancel', () => bridge.cancelClaudeSignIn());
+  ipcMain.handle('claude-auth:code', (_e, code) => bridge.claudeSignInCode(code));
+  ipcMain.handle('claude-auth:open', () => claudeAuth.url && /^https:\/\//.test(claudeAuth.url) && shell.openExternal(claudeAuth.url));
+  bridge.on('signin-url', (url) => setClaudeAuth({ url }));
+  checkClaudeAuth();
+  setInterval(checkClaudeAuth, 30 * MINUTE);
+}
 
 function registerCoworkIpc() {
   ipcMain.handle('cowork:state', () => cowork.state());

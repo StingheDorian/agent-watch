@@ -98,15 +98,37 @@ class Monitor extends EventEmitter {
     }
     found.sort((a, b) => b.mtime - a.mtime);
     const room = Math.max(0, MAX_SESSIONS - this.tracked.size);
-    for (const item of found.filter((item) => keep.has(item.id)).slice(0, room)) {
-      const session = new Session({ id: item.id, agent: item.adapter.agent, file: item.file });
-      if (item.cwd) session.cwd = item.cwd;
-      session.lastActivity = item.mtime; // refined once the log is read
-      const state = item.adapter.createState();
-      state.mtime = item.mtime; // fallback time for records without timestamps
-      this.tracked.set(item.id, { session, tail: new LineTail(item.file), adapter: item.adapter, state, fresh: true });
-    }
+    for (const item of found.filter((item) => keep.has(item.id)).slice(0, room)) this.admit(item);
     if (found.length) this.dirty = true;
+  }
+
+  admit(item) {
+    const session = new Session({ id: item.id, agent: item.adapter.agent, file: item.file });
+    if (item.cwd) session.cwd = item.cwd;
+    if (item.threadId) session.threadId = item.threadId;
+    session.lastActivity = item.mtime; // refined once the log is read
+    const state = item.adapter.createState();
+    state.mtime = item.mtime; // fallback time for records without timestamps
+    this.tracked.set(item.id, { session, tail: new LineTail(item.file), adapter: item.adapter, state, fresh: true });
+  }
+
+  // Track one session even if it is older than the lookback window or was
+  // rotated out, e.g. a Room's session after the Room sat idle for a week.
+  // Returns true if the session is tracked afterwards.
+  ensure(id) {
+    if (this.tracked.has(id)) return true;
+    for (const adapter of ADAPTERS) {
+      if (!this.enabled(adapter.agent) || !id.startsWith(adapter.agent + ':')) continue;
+      const item = adapter.discover().find((x) => x.id === id);
+      if (!item) continue;
+      let mtime = Date.now();
+      try { mtime = fs.statSync(item.file).mtimeMs; } catch { return false; }
+      this.admit({ ...item, adapter, mtime });
+      this.poll();
+      this.dirty = true;
+      return true;
+    }
+    return false;
   }
 
   poll(initial = false) {

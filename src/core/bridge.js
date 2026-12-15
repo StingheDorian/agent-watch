@@ -15,7 +15,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const http = require('http');
 const https = require('https');
@@ -294,12 +294,89 @@ class Bridge extends EventEmitter {
     args.splice(commandIndex < 0 ? args.length : commandIndex, 0, '-c', server);
   }
 
+  // ---- Claude sign-in ----------------------------------------------------------
+
+  // { loggedIn } from the CLI, or null when it can't tell (not installed, offline).
+  claudeAuthStatus() {
+    if (!this.exe) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      execFile(this.exe, [...(this.cliPrefix || []), 'auth', 'status', '--json'], { windowsHide: true, timeout: 20000 }, (err, stdout) => {
+        try { resolve({ loggedIn: !!JSON.parse(stdout).loggedIn }); } catch { resolve(err && err.code === 1 ? { loggedIn: false } : null); }
+      });
+    });
+  }
+
+  // Runs the CLI's own sign-in: it opens the browser, the user approves there,
+  // and the CLI stores the new login where every Claude run reads it.
+  claudeSignIn() {
+    if (this.signingIn) return this.signingIn;
+    this.signingIn = new Promise((resolve) => {
+      const child = spawn(this.exe, [...(this.cliPrefix || []), 'auth', 'login'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let announced = false;
+      const keep = (c) => {
+        out = (out + c.toString('utf8')).slice(-4000);
+        // The sign-in page address, in case the browser didn't open by itself.
+        const url = !announced && /https:\/\/\S+/.exec(out.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, ''));
+        if (url) {
+          announced = true;
+          this.emit('signin-url', url[0]);
+        }
+      };
+      child.stdout.on('data', keep);
+      child.stderr.on('data', keep);
+      // Give up after 10 minutes so a forgotten browser tab doesn't hang it.
+      const timer = setTimeout(() => this.stopProcess(child), 10 * 60_000);
+      const done = (ok, error) => {
+        clearTimeout(timer);
+        this.signingIn = null;
+        this.signInChild = null;
+        const url = /https:\/\/\S+/.exec(out.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, ''));
+        resolve({ ok, error, url: url ? url[0] : null });
+      };
+      this.signInChild = child;
+      child.on('error', (e) => done(false, e.message));
+      child.on('close', (code) => done(code === 0, code === 0 ? '' : 'Sign-in was not finished.'));
+    });
+    return this.signingIn;
+  }
+
+  // Fallback when the browser shows a code instead of returning by itself.
+  claudeSignInCode(code) {
+    const child = this.signInChild;
+    if (!child || !child.stdin.writable) return false;
+    child.stdin.write(String(code).trim() + '\n');
+    return true;
+  }
+
+  cancelClaudeSignIn() {
+    if (this.signInChild) this.stopProcess(this.signInChild);
+  }
+
+  stopProcess(child) {
+    if (!child || !child.pid || child.exitCode !== null) return;
+    if (IS_WIN) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    else child.kill();
+  }
+
   // ---- shared runner -----------------------------------------------------------
 
   spawnRun({ key, agent, exe, args, cwd, text, mode, requestedId, onId, starting, kind }) {
     const child = spawn(exe, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.running.set(key, child);
-    const emit = (ev) => this.emit('event', { sessionId: key, agent, ...ev });
+    // A run that reported a fatal error (e.g. an expired login) counts as
+    // failed even if the CLI exits 0, so autopilot never relays into it.
+    // It is reported once, with the 'closed' event.
+    let fatal = '';
+    let authFailed = false;
+    const emit = (ev) => {
+      if (ev.kind === 'error' && ev.fatal) {
+        if (!fatal) fatal = ev.text;
+        if (ev.auth) authFailed = true;
+        return;
+      }
+      this.emit('event', { sessionId: key, agent, ...ev });
+    };
     emit({ kind: 'sent', text, mode: mode || kind, ts: Date.now(), starting: !!starting });
     child.stdin.end(text);
 
@@ -327,7 +404,8 @@ class Bridge extends EventEmitter {
     child.on('close', (code) => {
       if (buf.trim()) handle(buf);
       this.running.delete(key);
-      emit({ kind: 'closed', code, text: code ? err.trim().split('\n').slice(-3).join(' ') : '' });
+      if (fatal) emit({ kind: 'closed', code: code || 1, text: fatal, auth: authFailed });
+      else emit({ kind: 'closed', code, text: code ? err.trim().split('\n').slice(-3).join(' ') : '' });
     });
   }
 
@@ -337,7 +415,14 @@ class Bridge extends EventEmitter {
     const d = parse(line);
     if (!d) return;
     if (d.type === 'system' && d.subtype === 'init') gotId(d.session_id);
-    else if (d.type === 'assistant') {
+    else if (d.type === 'assistant' && (d.error || syntheticError(d))) {
+      // The CLI reports API failures as a synthetic assistant message; that
+      // text is an error, not something the AI said.
+      const text = ((d.message && d.message.content) || []).map((p) => p.text || '').join(' ').trim() || d.error;
+      // Older CLIs leave out `error`; the text still says it's a sign-in problem.
+      const auth = d.error === 'authentication_failed' || /^Failed to authenticate\b|claude auth login|please run \/login/i.test(text);
+      emit({ kind: 'error', fatal: true, auth, text: auth ? 'Claude needs you to sign in again. Click “Sign in to Claude” — this message is sent again once you are signed in.' : text });
+    } else if (d.type === 'assistant') {
       for (const part of (d.message && d.message.content) || []) {
         if (part.type === 'text' && part.text.trim()) emit({ kind: 'reply', text: part.text });
         else if (part.type === 'tool_use') {
@@ -981,6 +1066,15 @@ class Bridge extends EventEmitter {
   stopAll() {
     for (const [id, child] of this.running) if (child) this.stop(id);
   }
+}
+
+// A CLI-made ("<synthetic>") assistant message that reports a failure. Other
+// synthetic messages (e.g. "No response requested.") are left alone.
+function syntheticError(d) {
+  const m = d.message;
+  if (!m || m.model !== '<synthetic>') return false;
+  const text = (m.content || []).map((p) => p.text || '').join(' ').trim();
+  return /^(Failed to authenticate|API Error|Invalid API key|Credit balance|You'?ve hit your|Prompt is too long|Request (failed|timed out))\b/i.test(text);
 }
 
 function parse(line) {

@@ -229,6 +229,20 @@ button:disabled { opacity: 0.4; cursor: default; }
 .rm.you { justify-content: flex-end; }
 .rm.you .bubble { background: var(--ink); color: var(--on-ink); max-width: 85%; }
 .rm.system { justify-content: center; font-size: 11.5px; color: var(--muted); }
+.signin-banner { position: fixed; top: 60px; left: 50%; transform: translateX(-50%); z-index: 1000; display: flex; align-items: center; gap: 12px; max-width: min(560px, calc(100vw - 32px)); padding: 10px 10px 10px 14px; border: 1px solid #d9a441; border-radius: 12px; background: #fff8e8; color: var(--soft); box-shadow: 0 8px 30px rgba(0, 0, 0, 0.12); }
+.signin-banner[hidden] { display: none; }
+.signin-banner .signin-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.signin-banner b { color: var(--ink); font-size: 13px; }
+.signin-banner small { font-size: 11.5px; color: var(--muted); }
+.signin-banner .btn { flex: none; }
+.signin-code { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.signin-code[hidden] { display: none; }
+.signin-code input { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--line-2); border-radius: 7px; background: var(--surface); color: var(--ink); font: 12px var(--mono); }
+.signin-code a { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.signin-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--claude); }
+.signin-banner.busy .signin-dot { animation: signinPulse 1.2s ease-in-out infinite; }
+@keyframes signinPulse { 50% { opacity: 0.25; } }
+:root[data-theme='dark'] .signin-banner, :root[data-theme='system-dark'] .signin-banner { background: #332c1d; border-color: #8a713e; color: #e3dac8; }
 .script-approval { display: flex; flex-direction: column; gap: 5px; padding: 10px; border: 1px solid #d9a441; border-radius: 10px; background: #fff8e8; color: var(--soft); font-size: 11px; }
 .script-approval code { font-family: var(--mono); font-weight: 700; color: var(--ink); }
 .script-approval > span { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
